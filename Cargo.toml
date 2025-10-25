@@ -1,6 +1,10 @@
 [package]
-name = "tp-grupal-arustrados"
+name = "tp_grupal_arustrados"
 version = "0.1.0"
 edition = "2024"
+
+[[bin]]
+name = "2025-2c-tp-grupal-arustrados"
+path = "src/main.rs"
 
 [dependencies]

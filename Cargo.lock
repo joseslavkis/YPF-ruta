@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "tp-grupal-arustrados"
+name = "tp_grupal_arustrados"
 version = "0.1.0"
