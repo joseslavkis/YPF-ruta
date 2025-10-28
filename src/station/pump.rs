@@ -1,6 +1,6 @@
 
 use actix::prelude::*;
-use crate::messages::{MsgAskForSale, MsgFinalDecision};
+use crate::utils::messages::{MsgAskForSale, MsgFinalDecision};
 use crate::station::station::Station;
 use crate::utils::types::Fuel;
 
