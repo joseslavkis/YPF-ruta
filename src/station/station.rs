@@ -1,25 +1,23 @@
 use actix::prelude::*;
 use std::net::TcpStream;
 use crate::station::pump::Pump;
-use std::net::Ipaddr;
+use std::net::Ipv4Addr;
+use crate::messages::{MsgAskForSale, MsgFinalDecision};
+
 pub struct Station {
     id: usize,
     pumps: Vec<Addr<Pump>>,
+    /*
     region_connection: TcpStream,
     payments_to_send: Vec<Payment>,//para cuando esta offline
     map: HashMap<usize, (String, Ipaddr::Ipv4Addr)>,//id, (role, ip)
     id_coordinador: usize,
+     */
 }
 
 impl Station {
-    pub fn new(id: usize, address: &String) -> Self {
-        stream = TcpStream::connect(address);
-        let mut pumps = Vec::new();
-        
-        for _ in 0..4 {
-            pumps.push(Pump::new())
-        }
-        Station { id, pumps, region_connection: RegionConnection::new(stream), payments_to_send: Vec::new() }
+    pub fn new(id: usize) -> Self {
+        Station { id, pumps: Vec::new() }
     }
 
     pub fn add_pump(&mut self, pump: Addr<Pump>) {
@@ -31,12 +29,15 @@ impl Actor for Station {
     type Context = Context<Self>;
 }
 
-impl Handler<AskForSale> for Station {
+impl Handler<MsgAskForSale> for Station {
     type Result = ();
 
-    fn handle(&mut self, msg: AskForSale, _ctx: &mut Context<Self>) -> Self::Result {
-        spent = msg.liters * msg.price_per_liter;
+    fn handle(&mut self, msg: MsgAskForSale, _ctx: &mut Context<Self>) -> Self::Result {
+        println!("[Estación {}]: Recibida solicitud de venta del Surtidor.", self.id);
+        let spent = msg.liters * msg.fuel.price_per_liter;
 
+        //por ahora no hacemos la lógica de conectividad tcp
+        /*
         //self.regionConnection .send(VerifySale { card: msg.card, company: msg.company, spent })
         stream.write("msg".as_bytes());
         if msg.card.limit() >= msg.card.spent() + spent && msg.company.limit() >= msg.company.spent() + spent {
@@ -45,7 +46,12 @@ impl Handler<AskForSale> for Station {
         } else {
             println!("Venta rechazada para la tarjeta {}", msg.card.id());
             Err(())
-        }
+        }*/
+        
+        println!("[Estación {}]: Aprobando...", self.id);
+        let decision = MsgFinalDecision { approved: true };
+        
+        msg.pump_addr.do_send(decision);
     }
 }
 

@@ -1,25 +1,50 @@
 
 use actix::prelude::*;
-
-pub struct Fuel {
-    pub fuel_type: String,
-    pub price_per_liter: f64,
-}
+use crate::messages::{MsgAskForSale, MsgFinalDecision};
+use crate::station::station::Station;
+use crate::utils::types::Fuel;
 
 pub struct Pump {
     id: usize,
     station_address: Addr<Station>,   
 }
 
+impl Pump {
+    pub fn new(id: usize, station_address: Addr<Station>) -> Self {
+        Pump { id, station_address }
+    }
+}
 
 impl Actor for Pump {
     type Context = Context<Self>;
+
+    //para que desde main se arranque la venta --> a falta de vehículo
+    fn started(&mut self, ctx: &mut Self::Context) {
+        println!("[Surtidor {}]: Prendido. Se pide autorización para venta", self.id);
+
+        let fuel = Fuel {
+            fuel_type: "Super".to_string(),
+            price_per_liter: 1000.0,
+        };
+
+        let ask_msg = MsgAskForSale {
+            card_id: 12345,
+            liters: 20.0,
+            fuel,
+            pump_addr: ctx.address(),
+        };
+        self.station_address.do_send(ask_msg);
+    }
 }
 
-impl Handler<EndSale> for Pump {
+impl Handler<MsgFinalDecision> for Pump {
     type Result = ();
 
-    fn handle(&mut self, _msg: EndSale, _ctx: &mut Context<Self>) -> Self::Result {
-        println!("Finalizando venta de combustible.");
+    fn handle(&mut self, msg: MsgFinalDecision, _ctx: &mut Context<Self>) -> Self::Result {
+        if msg.approved {
+            println!("[Surtidor {}]: Venta APROBADA. Cargando nafta", self.id);
+        } else {
+            println!("[Surtidor {}]: Venta RECHAZADA.", self.id);
+        }
     }
 }
