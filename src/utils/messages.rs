@@ -9,6 +9,7 @@ use crate::utils::types::{CardData, CardId, CompanyData, CompanyId, Fuel, Paymen
 pub struct MsgAskForSale {
     pub card_id: usize,
     pub liters: f64,
+    pub company_id: usize,
     pub fuel: Fuel,
     pub pump_addr: Addr<Pump>,
 }
@@ -25,6 +26,7 @@ pub struct MsgFinalDecision {
 pub struct ValidateSaleRequest {
     pub station_id: usize,
     pub card_id: usize,
+    pub company_id: usize,
     pub amount: f64,
 }
 

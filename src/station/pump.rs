@@ -30,6 +30,7 @@ impl Actor for Pump {
         let ask_msg = MsgAskForSale {
             card_id: 12345,
             liters: 20.0,
+            company_id: 67890,
             fuel,
             pump_addr: ctx.address(),
         };

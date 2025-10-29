@@ -1,4 +1,7 @@
 use actix::prelude::*;
+use actix_rt::net::TcpStream;
+use tokio::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 use tp_grupal_arustrados::station::pump::Pump;
 use tp_grupal_arustrados::station::station::Station;
@@ -6,7 +9,20 @@ use tp_grupal_arustrados::station::station::Station;
 async fn main() {
     println!("Iniciamos la estación de servicio con surtidores.");
 
-    let station_actor = Station::new(1).start();
+    let stream = TcpStream::connect("127.0.0.1:6000").await;
+
+    let region_stream = match stream {
+        Ok(s) => {
+            println!("Conectado al coordinador regional.");
+            Arc::new(Mutex::new(s))
+        }
+        Err(e) => {
+            println!("No se pudo conectar al coordinador regional: {}", e);
+            return;
+        }
+    };
+
+    let station_actor = Station::new(1, region_stream).start();
 
     let mut pump_addrs = Vec::new();
     for i in 0..4 {
