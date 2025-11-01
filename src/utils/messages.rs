@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use actix::{Addr, Message};
+use actix::Message;
 use serde::{Deserialize, Serialize};
-use crate::station::pump::{Pump};
 use crate::utils::types::{CardData, CardId, CompanyData, CompanyId, Fuel, Payment};
 
 #[derive(Message)]
@@ -11,20 +10,21 @@ pub struct MsgAskForSale {
     pub liters: f64,
     pub company_id: usize,
     pub fuel: Fuel,
-    pub pump_addr: Addr<Pump>,
+    pub pump_id: usize,
 }
-#[derive(Message)]
+#[derive(Message, Deserialize)]
 #[rtype(result = "()")]
 pub struct MsgFinalDecision {
     pub approved: bool,
+    pub reason: Option<String>,
 }
-
 
 //lo que la estación envia por tcp a su coordinador regional
 //estación --> coordinador regional (subserver)
 #[derive(Serialize, Debug, Clone)]
 pub struct ValidateSaleRequest {
     pub station_id: usize,
+    pub pump_id: usize,
     pub card_id: usize,
     pub company_id: usize,
     pub amount: f64,
@@ -68,4 +68,16 @@ pub struct SyncResponse {
     pub success: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+pub enum SubServerMessage {
+    MsgSyncAck,
+    MsgPaymentResponse {
+        transaction_id: u64,
+        card_id: usize,
+        pump_id: usize,
+        approved: bool,
+        reason: Option<String>,
+        cache_data: Option<String> //el subserver adjunta la informacion de la tarjeta en cuestión → lo hace de forma “reactiva”
+    }
+}
 

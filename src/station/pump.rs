@@ -19,7 +19,7 @@ impl Actor for Pump {
     type Context = Context<Self>;
 
     //para que desde main se arranque la venta --> a falta de vehículo
-    fn started(&mut self, ctx: &mut Self::Context) {
+    fn started(&mut self, _ctx: &mut Self::Context) {
         println!("[Surtidor {}]: Prendido. Se pide autorización para venta", self.id);
 
         let fuel = Fuel {
@@ -32,7 +32,7 @@ impl Actor for Pump {
             liters: 20.0,
             company_id: 67890,
             fuel,
-            pump_addr: ctx.address(),
+            pump_id: 1,
         };
         self.station_address.do_send(ask_msg);
     }
