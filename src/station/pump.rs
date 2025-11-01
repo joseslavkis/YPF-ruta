@@ -1,12 +1,13 @@
-
 use actix::prelude::*;
 use crate::utils::messages::{MsgAskForSale, MsgFinalDecision};
 use crate::station::station::Station;
 use crate::utils::types::Fuel;
+use tokio::time::sleep;
+use std::time::Duration;
 
 pub struct Pump {
     id: usize,
-    station_address: Addr<Station>,   
+    station_address: Addr<Station>,
 }
 
 impl Pump {
@@ -19,22 +20,31 @@ impl Actor for Pump {
     type Context = Context<Self>;
 
     //para que desde main se arranque la venta --> a falta de vehículo
-    fn started(&mut self, _ctx: &mut Self::Context) {
-        println!("[Surtidor {}]: Prendido. Se pide autorización para venta", self.id);
+    fn started(&mut self, ctx: &mut Self::Context) {
+        println!("[Surtidor {}]: Prendido.", self.id);
 
-        let fuel = Fuel {
-            fuel_type: "Super".to_string(),
-            price_per_liter: 1000.0,
-        };
+        //simula venta después de 2 segundos
+        let self_addr = ctx.address().clone();
+        let station_addr = self.station_address.clone();
+        let pump_id = self.id;
 
-        let ask_msg = MsgAskForSale {
-            card_id: 12345,
-            liters: 20.0,
-            company_id: 67890,
-            fuel,
-            pump_id: 1,
-        };
-        self.station_address.do_send(ask_msg);
+        actix::spawn(async move {
+            sleep(Duration::from_secs(2)).await;
+            println!("[Surtidor {}]: Se pide autorización para venta", pump_id);
+
+            let fuel = Fuel {
+                fuel_type: "Super".to_string(),
+                price_per_liter: 1000.0,
+            };
+
+            let ask_msg = MsgAskForSale {
+                card_id: 12345,
+                liters: 20.0,
+                fuel,
+                pump_addr: self_addr,
+            };
+            station_addr.do_send(ask_msg);
+        });
     }
 }
 
@@ -45,7 +55,7 @@ impl Handler<MsgFinalDecision> for Pump {
         if msg.approved {
             println!("[Surtidor {}]: Venta APROBADA. Cargando nafta", self.id);
         } else {
-            println!("[Surtidor {}]: Venta RECHAZADA.", self.id);
+            println!("[Surtidor {}]: Venta RECHAZADA. Razón: {}", self.id, msg.reason.unwrap_or("S/D".to_string()));
         }
     }
 }
