@@ -1,9 +1,9 @@
-use actix::prelude::*;
-use crate::utils::messages::{MsgAskForSale, MsgFinalDecision};
 use crate::station::station::Station;
+use crate::utils::messages::{MsgAskForSale, MsgFinalDecision};
 use crate::utils::types::Fuel;
-use tokio::time::sleep;
+use actix::prelude::*;
 use std::time::Duration;
+use tokio::time::sleep;
 
 pub struct Pump {
     id: usize,
@@ -12,7 +12,10 @@ pub struct Pump {
 
 impl Pump {
     pub fn new(id: usize, station_address: Addr<Station>) -> Self {
-        Pump { id, station_address }
+        Pump {
+            id,
+            station_address,
+        }
     }
 }
 
@@ -55,7 +58,11 @@ impl Handler<MsgFinalDecision> for Pump {
         if msg.approved {
             println!("[Surtidor {}]: Venta APROBADA. Cargando nafta", self.id);
         } else {
-            println!("[Surtidor {}]: Venta RECHAZADA. Razón: {}", self.id, msg.reason.unwrap_or("S/D".to_string()));
+            println!(
+                "[Surtidor {}]: Venta RECHAZADA. Razón: {}",
+                self.id,
+                msg.reason.unwrap_or("S/D".to_string())
+            );
         }
     }
 }

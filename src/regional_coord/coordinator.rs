@@ -1,9 +1,8 @@
+use crate::utils::messages::MsgPaymentRequest;
+use crate::utils::types::FullCardData;
 use actix::prelude::*;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use crate::config::ProcesoInfo;
-use crate::utils::messages::MsgPaymentRequest;
-use crate::utils::types::FullCardData;
 
 pub struct RegionalCoordinator {
     id: u32,
@@ -18,14 +17,15 @@ pub struct RegionalCoordinator {
 }
 
 impl RegionalCoordinator {
-
     pub fn new(id: u32, map: HashMap<u32, (String, SocketAddr)>) -> Self {
-
-        println!("[Coord. {}] (Cerebro): Creado. Asumiendo rol de Líder (ID {}).", id, id);
+        println!(
+            "[Coord. {}] (Cerebro): Creado. Asumiendo rol de Líder (ID {}).",
+            id, id
+        );
 
         RegionalCoordinator {
             id,
-            central_server_addr: SocketAddr::new("127.0.0.1".parse().unwrap(), 5000),//todo: cambiar esto
+            central_server_addr: SocketAddr::new("127.0.0.1".parse().unwrap(), 5000), //todo: cambiar esto
             map,
             card_cache: HashMap::new(),
             unreported_spent: HashMap::new(),

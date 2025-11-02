@@ -1,5 +1,5 @@
-use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub type CardId = usize;
 pub type CompanyId = usize;
@@ -15,7 +15,7 @@ pub struct Fuel {
 pub struct OfflineSale {
     pub card_id: usize,
     pub price_amount: u64,
-    pub timestamp: u64, //tiempo exacto de cuando se realizó la venta
+    pub timestamp: u64,          //tiempo exacto de cuando se realizó la venta
     pub approval_reason: String, //ej: "BlindApproval", "LocalCacheOk"
 }
 
@@ -28,8 +28,6 @@ pub struct FullCardData {
     pub hard_limit_price: u64,
     pub last_known_global_spent: u64,
 }
-
-
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CentralCardData {
@@ -52,9 +50,6 @@ pub enum LockedResource {
     Company(usize),
     Card(usize),
 }
-
-
-
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct StationCardCache {

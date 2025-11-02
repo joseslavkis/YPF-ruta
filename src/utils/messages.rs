@@ -1,8 +1,11 @@
+use crate::station::pump::Pump;
+pub(crate) use crate::utils::types::{
+    CentralCardData, CentralCompanyData, Fuel, FullCardData, LockedResource, OfflineSale,
+    StationCardCache,
+};
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap};
-use crate::station::pump::Pump;
-pub(crate) use crate::utils::types::{StationCardCache, Fuel, OfflineSale, CentralCompanyData, CentralCardData, FullCardData, LockedResource};
+use std::collections::HashMap;
 //surtidor --> estación
 #[derive(Message)]
 #[rtype(result = "()")]
@@ -61,7 +64,6 @@ ACA FALTAN ELECTION MSGS, HEARTBEATS, ETC.
 
 */
 
-
 //Estacion -> Subservidor (TCP)
 //Petición de validación para una venta online.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -80,7 +82,7 @@ pub struct MsgPaymentResponse {
     pub card_id: usize,
     pub approved: bool,
     pub reason: Option<String>,
-    pub cache_data: Option<StationCardCache>,//update de esa tarjeta
+    pub cache_data: Option<StationCardCache>, //update de esa tarjeta
 }
 
 //Estacion -> Subservidor (TCP)
@@ -91,33 +93,62 @@ pub struct MsgReportOfflineSale {
     pub sale: OfflineSale,
 }
 
-
 //para admin (internos)
-#[derive(Message)] #[rtype(result = "()")]
-pub struct MsgSendRequestLock { pub resource: LockedResource }
-#[derive(Message)] #[rtype(result = "()")]
-pub struct MsgSendUpdateLimit { pub resource: LockedResource, pub new_limit: u64 }
-#[derive(Message)] #[rtype(result = "()")]
-pub struct MsgSendReleaseLock { pub resource: LockedResource }
-#[derive(Message)] #[rtype(result = "()")]
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSendRequestLock {
+    pub resource: LockedResource,
+}
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSendUpdateLimit {
+    pub resource: LockedResource,
+    pub new_limit: u64,
+}
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSendReleaseLock {
+    pub resource: LockedResource,
+}
+#[derive(Message)]
+#[rtype(result = "()")]
 pub struct MsgSendRequestData;
-#[derive(Message)] #[rtype(result = "()")]
-pub struct MsgReceivedLockGranted { pub resource: LockedResource }
-#[derive(Message)] #[rtype(result = "()")]
-pub struct MsgReceivedLockDenied { pub resource: LockedResource, pub reason: String }
-#[derive(Message)] #[rtype(result = "()")]
-pub struct MsgReceivedUpdateResponse { pub resource: LockedResource, pub success: bool, pub reason: Option<String> }
-#[derive(Message)] #[rtype(result = "()")]
-pub struct MsgReceivedDataResponse { pub company_data: CentralCompanyData, pub cards_data: HashMap<usize, CentralCardData> }
-#[derive(Message)] #[rtype(result = "()")]
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgReceivedLockGranted {
+    pub resource: LockedResource,
+}
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgReceivedLockDenied {
+    pub resource: LockedResource,
+    pub reason: String,
+}
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgReceivedUpdateResponse {
+    pub resource: LockedResource,
+    pub success: bool,
+    pub reason: Option<String>,
+}
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgReceivedDataResponse {
+    pub company_data: CentralCompanyData,
+    pub cards_data: HashMap<usize, CentralCardData>,
+}
+#[derive(Message)]
+#[rtype(result = "()")]
 pub struct MsgServerDisconnected;
 
 //subservidor -> Estacion (TCP)
 //ack de un MsgReportOfflineSale.
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MsgSyncAck {
     pub card_id: usize,
-    pub cache_data: Option<StationCardCache>,//devuelve cache actualizada
+    pub cache_data: Option<StationCardCache>, //devuelve cache actualizada
 }
 
 //Subservidor -> Servidor Central (TCP)
@@ -145,7 +176,7 @@ pub struct MsgBalanceCheckResponse {
     pub station_id: u32,
     pub approved: bool,
     pub reason: Option<String>,
-    pub updated_cache_data: Option<FullCardData>
+    pub updated_cache_data: Option<FullCardData>,
 }
 
 //Administrador -> Servidor Central (TCP)
@@ -170,8 +201,6 @@ pub struct MsgAdminDataResponse {
     pub company_data: CentralCompanyData,
     pub cards_data: HashMap<usize, CentralCardData>,
 }
-
-
 
 //Administrador -> Servidor Central (TCP)
 #[derive(serde::Serialize, serde::Deserialize)]

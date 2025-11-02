@@ -1,11 +1,11 @@
 use actix::prelude::*;
 use std::env;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tp_grupal_arustrados::config;
+use tp_grupal_arustrados::config::ProcesoInfo;
 use tp_grupal_arustrados::station::pump::Pump;
 use tp_grupal_arustrados::station::station::Station;
-use std::net::SocketAddr;
-use tp_grupal_arustrados::config::ProcesoInfo;
 
 #[actix_rt::main]
 async fn main() {
@@ -30,24 +30,31 @@ async fn main() {
     let leader_info = match candidates.last() {
         Some(info) => info,
         None => {
-            eprintln!("[Estación {}] Error: No se encontró ningún 'candidato_a_subservidor' en map.json", station_id);
+            eprintln!(
+                "[Estación {}] Error: No se encontró ningún 'candidato_a_subservidor' en map.json",
+                station_id
+            );
             std::process::exit(1);
         }
     };
 
-    let subserver_addr: SocketAddr = match format!("{}:{}", leader_info.ip, leader_info.port).parse::<SocketAddr>() {
+    let subserver_addr: SocketAddr = match format!("{}:{}", leader_info.ip, leader_info.port)
+        .parse::<SocketAddr>()
+    {
         Ok(addr) => addr,
         Err(e) => {
             eprintln!(
                 "[Estación {}] IP/Puerto de líder inválido en map.json (id: {}, ip: {}, port: {}): {}",
-                station_id, leader_info.id, leader_info.ip, leader_info.port, e);
+                station_id, leader_info.id, leader_info.ip, leader_info.port, e
+            );
             std::process::exit(1);
         }
     };
 
     println!(
         "[Estación {}]: Subservidor líder inicial encontrado: ID {} en {}",
-        station_id, leader_info.id, subserver_addr);
+        station_id, leader_info.id, subserver_addr
+    );
 
     let station_actor = Station::new(station_id, subserver_addr, config_map).start();
 
@@ -57,7 +64,10 @@ async fn main() {
         pump_addrs.push(pump_addr);
     }
 
-    println!("[Estación {}]: Actores de Estación y Surtidores arrancados.", station_id);
+    println!(
+        "[Estación {}]: Actores de Estación y Surtidores arrancados.",
+        station_id
+    );
 
     tokio::time::sleep(Duration::from_secs(600)).await;
 
