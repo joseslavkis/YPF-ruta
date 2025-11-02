@@ -29,6 +29,8 @@ pub struct FullCardData {
     pub last_known_global_spent: u64,
 }
 
+
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CentralCardData {
     pub company_id: usize,
