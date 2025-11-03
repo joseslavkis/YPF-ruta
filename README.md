@@ -141,6 +141,7 @@ pub struct MsgFinalDecision {
 }
 ```
 Origen: Estación -> Surtidor.
+
 Comportamiento:
 - Si `approved == true`, el surtidor procede con la carga y muestra “Venta aprobada”.
 - Si `approved == false`, aborta la operación localmente y muestra “Venta rechazada” junto con `reason` si existe.
@@ -418,6 +419,7 @@ Esto garantiza consistencia eventual sin perder ventas aunque la conexión vuelv
 
 
 ---
+
 
 
 
