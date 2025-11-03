@@ -69,18 +69,52 @@ El sistema está compuesto por cinco niveles jerárquicos principales, cada uno 
 
 ## Flujo general de comunicación
 ```
-                                                     Cliente (tarjeta) 
-                                                         ↓
-                                                     Surtidor
-                                                         ↓
-                                                     Estación
-                                                         ↓
-                                                     Subservidor Regional
-                                                         ↓
-                                                     Servidor Central
-                                                         ↕
-                                                     Administrador
+                                                 Cliente (tarjeta) 
+                                                     ↓
+                                                 Surtidor
+                                                     ↓
+                                                 Estación
+                                                     ↓
+                                                 Subservidor Regional
+                                                     ↓
+                                                 Servidor Central
+                                                     ↕
+                                                 Administrador
 ```
+1. El **cliente** pasa la tarjeta en el **surtidor**.
+2. El **surtidor** envía un mensaje `MsgAskForSale` a su **estación**.
+3. La **estación**, si está online, reenvía un `MsgPaymentRequest` al **subservidor** correspondiente.
+4. El **subservidor** valida la transacción localmente o la reenvía al **servidor central** si el monto cae en la zona de riesgo.
+5. La **respuesta** fluye de vuelta hasta el surtidor, que muestra la aprobación o rechazo.
+6. Si la estación está offline, aprueba localmente y almacena la transacción en su buffer, sincronizándola luego cuando la conexión se restablece.
+
+## Protocolos de comunicación y Serialización
+Cada nivel de la arquitectura utiliza un protocolo de transporte y aplicación apropiado:
+| Comunicación                     | Transporte        | Protocolo de aplicación                   |
+| -------------------------------- | ----------------- | ----------------------------------------- |
+| Surtidor ↔ Estación              | Actix (in-memory) | Mensajes internos Actix                   |
+| Estación ↔ Subservidor           | TCP               | Mensajes serializados con `serde`         |
+| Subservidor ↔ Servidor Central   | TCP               | Mensajes `serde` binarios                 |
+| Subservidor ↔ Subservidor        | TCP               | Mensajes de elección (Bully) y heartbeats |
+| Administrador ↔ Servidor Central | TCP               | Mensajes `serde` binarios                 |
+
+- **Transporte**: **TCP**. Se elige sobre UDP por su fiabilidad. Es inaceptable perder un reporte de venta o una respuesta de pago.
+- **Payload (Framing)**: NDJSON (Newline Delimited JSON). Cada mensaje JSON se envía como una sola línea, terminado en un carácter **\n**.
+- La **serialización** de los mensajes se realiza mediante **Serde**, utilizando un formato binario eficiente para minimizar el tráfico.
+
+## Herramientas de COncurrencia Distribuida
+El diseño utiliza dos herramientas de concurrencia distribuida vistas en la cátedra para cumplir con los requisitos del TP:
+1. **Elección de Líder (Algoritmo Bully)**: Utilizado por los **Subservidores** para asegurar la Alta Disponibilidad (HA). Si el líder regional (el `candidato_a_subservidor` con el ID más alto) se cae, se inicia una elección. El ganador se anuncia con un mensaje `MsgCoordinator`. Se asume el riesgo conocido de **Split-Brain**.
+2. **Exclusión Mutua (Algoritmo Centralizado)**: Utilizado por el **Servidor Central** para proteger la modificación de límites. El Servidor Central actúa como el **único coordinador**. Los **Administradores** deben solicitarle un `MsgAdminRequestLock` sobre un `LockedResource` (tarjeta o compañía) antes de poder enviar un `MsgAdminUpdateLimit`.
+
+## Justificación del diseño
+Esta arquitectura distribuida cumple con los objetivos del enunciado:
+- **Disponibilidad**: Cada estación puede operar aún sin conectividad, registrando las ventas localmente.
+- **Tolerancia a particiones**: Las regiones pueden reorganizarse dinámicamente mediante el algoritmo Bully, sin intervención del servidor central.
+- **Minimización del tráfico de red**: Los subservidores regionales agrupan y reportan ventas en lotes, reduciendo la cantidad de mensajes.
+- **Consistencia eventual garantizada**: Los buffers offline, la lógica de sincronización y las actualizaciones periódicas de caché garantizan que el sistema converge al estado correcto una vez restablecidas las comunicaciones (con ciertos riesgos asumidos mas adelante).
+- **Escalabilidad**: El modelo jerárquico permite soportar cientos de estaciones por subservidor sin saturar el servidor central.
+En conjunto, el diseño logra un equilibrio entre eficiencia, disponibilidad y robustez, aplicando principios de concurrencia y distribución consistentes con los vistos en la materia.
 
 ---
 
@@ -118,6 +152,7 @@ El sistema está compuesto por cinco niveles jerárquicos principales, cada uno 
 
 
 ---
+
 
 
 
