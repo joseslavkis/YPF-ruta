@@ -167,7 +167,29 @@ Cuándo se manda: cuando un cliente presenta la tarjeta e intenta iniciar una ca
 Propósito: pedir autorización de pago para `card_id` por `liters` litros del combustible `fuel`.
 
 Fijate el detalle importante: el mensaje incluye `pump_addr`. Eso permite que la Estación responda a ese Surtidor en particular de manera asíncrona, incluso si hay varios surtidores pidiendo a la vez. Esto demuestra que estamos pensando concurrencia.
+### Protocolos de transporte y de aplicación
+- **Transporte**: la comunicación Surtidor <-> Estación es toda interna al proceso, usando el runtime de Actix; no se abre ningún socket ni se usa TCP/UDP.
+- **Protocolo de aplicación**: mensajes (`MsgAskForSale`, `MsgFinalDecision`) son structs de Rust que implementan `actix::Message`.
+Esto cumple con el modelo de actores de la materia: un actor procesa un mensaje a la vez, evitando condiciones de carrera dentro de su propio estado.
+###Casos de interés
+- Caso feliz:
+  1. Cliente pasa la tarjeta.
+  2. Surtidor envía `MsgAskForSale` a la Estación.
+  3. La Estación consulta/decide.
+  4. El Surtidor recibe `MsgFinalDecision { approved: true }`.
+  5. Muestra “Venta aprobada” y libera el combustible.
 
+- Caso rechazado:
+  1. Cliente pasa la tarjeta.
+  2. Surtidor envía `MsgAskForSale`.
+  3. La Estación determina que la tarjeta no puede pagar (límite excedido, tarjeta inválida, etc.).
+  4. El Surtidor recibe `MsgFinalDecision { approved: false, reason: Some("Límite superado") }`.
+  5. Muestra “Venta rechazada” y no despacha combustible.
+
+- Concurrencia / simultaneidad:
+Si dos clientes distintos están usando dos surtidores distintos al mismo tiempo, cada Surtidor manda su propio `MsgAskForSale` con su propia `pump_addr`. Entonces la Estación puede manejar múltiples pedidos concurrentes y responder a cada uno sin mezclar aprobaciones. Esto es clave para el TP porque demuestra que el diseño contempla concurrencia real entre actores.
+
+## Estación
 
 ---
 
@@ -200,6 +222,7 @@ Fijate el detalle importante: el mensaje incluye `pump_addr`. Eso permite que la
 
 
 ---
+
 
 
 
