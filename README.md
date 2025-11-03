@@ -70,15 +70,15 @@ El sistema está compuesto por cinco niveles jerárquicos principales, cada uno 
 ## Flujo general de comunicación
 ```
 Cliente (tarjeta) 
-    U+2193
+    ↓
 Surtidor
-    &darr;
+    ↓
 Estación
-    \u2193
+    ↓
 Subservidor Regional
-    \u2193
+    ↓
 Servidor Central
-    \u2193
+    ↕
 Administrador
 ```
 
@@ -118,5 +118,6 @@ Administrador
 
 
 ---
+
 
 
