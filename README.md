@@ -361,9 +361,9 @@ Acá damos disponibilidad máxima aunque no tengamos confirmación central.
 ### Caso 3: OFFLINE (tarjeta conocida, aprobada con “airbag local”)
 1. La tarjeta sí está en `card_cache` con `soft_limit_price`, `hard_limit_price` y `last_known_global_spent`.
 2. Calculamos el “gasto estimado” sumando:
-  - lo que sabemos que llevaba gastado (`last_known_global_spent`),
-  - lo gastado en esta desconexión (`current_offline_session_spent`),
-  - más el monto actual (`price_amount`).
+    - lo que sabemos que llevaba gastado (`last_known_global_spent`),
+    - lo gastado en esta desconexión (`current_offline_session_spent`),
+    - más el monto actual (`price_amount`).
 3. Si ese estimado sigue debajo del `soft_limit_price`, aprobamos.
 4. Guardamos la venta en `offline_buffer` con `approval_reason: "LocalCacheOk"`.
 5. Actualizamos `current_offline_session_spent` para esa tarjeta.
@@ -418,6 +418,7 @@ Esto garantiza consistencia eventual sin perder ventas aunque la conexión vuelv
 
 
 ---
+
 
 
 
