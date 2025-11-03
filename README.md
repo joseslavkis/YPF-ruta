@@ -140,7 +140,7 @@ pub struct MsgFinalDecision {
     pub reason: Option<String>, // si fue rechazado, por qué
 }
 ```
-Origen: Estación -> Surtidor.
+Origen: **Estación -> Surtidor**.
 
 Comportamiento:
 - Si `approved == true`, el surtidor procede con la carga y muestra “Venta aprobada”.
@@ -163,7 +163,7 @@ pub struct Fuel {
     pub price_per_liter: f64,
 }
 ```
-Destino: Surtidor -> Estación.
+Destino: **Surtidor -> Estación**.
 
 Cuándo se manda: cuando un cliente presenta la tarjeta e intenta iniciar una carga.
 
@@ -251,7 +251,7 @@ Detalles importantes del estado:
 
 ## Mensajes que recibe
 
-1. Desde un Surtidor -> Estación (Actix interno)
+1. Desde un **Surtidor -> Estación** (Actix interno)
 ```rust
 #[derive(Message)]
 #[rtype(result = "()")]
@@ -269,7 +269,7 @@ Al recibir este mensaje:
   - Se guarda `pending_requests[tid] = pump_addr` para poder matchear la respuesta más tarde.
 - Si `is_online == false`: entra en modo offline (ver Casos de interés más abajo).
 
-2. Desde el Subservidor -> Estación (respuesta a una venta online)
+2. Desde el **Subservidor -> Estación** (respuesta a una venta online)
 ```rust
 pub struct MsgPaymentResponse {
     transaction_id: u64,
@@ -285,7 +285,7 @@ Acciones al recibirlo:
 - Le reenvía a ese surtidor un `MsgFinalDecision { approved, reason }`.
 - Si `cache_data` viene con información nueva de la tarjeta, actualiza `card_cache[card_id]` con esos límites/gasto. Eso refresca el conocimiento local de la estación en caliente.
 
-3. Desde el Subservidor -> Estación (sync de ventas offline ya procesadas)
+3. Desde el **Subservidor -> Estación** (sync de ventas offline ya procesadas)
 ```rust
 pub struct MsgSyncAck {
     card_id: usize,
@@ -298,7 +298,7 @@ Acciones:
 - Borra la venta correspondiente del `offline_buffer` una vez que recibió el ACK.
 - Si viene `cache_data`, vuelve a actualizar la caché local de esa tarjeta.
 
-4. Desde la Oreja -> Estación (cambios de conectividad)
+4. Desde la **Oreja -> Estación** (cambios de conectividad)
 ```rust
 #[derive(Message)]
 #[rtype(result = "()")]
@@ -311,7 +311,7 @@ pub struct MsgConnectionRestored;
 - `MsgConnectionLost`: marca `is_online = false`.
 - `MsgConnectionRestored`: marca `is_online = true`, resetea `current_offline_session_spent`, y dispara el vaciado del `offline_buffer` reportando venta por venta al subservidor (con espera de ACK por cada una).
 ### Mensajes que envía
-1. Estación -> Surtidor (Actix interno)
+1. **Estación -> Surtidor** (Actix interno)
 ```rust
 #[derive(Message)]
 #[rtype(result = "()")]
@@ -322,7 +322,7 @@ pub struct MsgFinalDecision {
 ```
 Se lo envía al surtidor dueño del pedido original, para decirle “Aprobado” o “Rechazado” y opcionalmente por qué.
 
-2. Estación -> Subservidor (venta online normal)
+2. **Estación -> Subservidor** (venta online normal)
 ```rust
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgPaymentRequest {
@@ -335,7 +335,7 @@ pub struct MsgPaymentRequest {
 Esto viaja por TCP. Representa “esta estación está intentando cobrarle este monto a esta tarjeta en esta transacción concreta”.
 El `transaction_id` permite correlacionar luego la respuesta `MsgPaymentResponse` con el surtidor correcto.
 
-3. Estación -> Subservidor (venta offline acumulada que se está subiendo al volver online)
+3. **Estación -> Subservidor** (venta offline acumulada que se está subiendo al volver online)
 ```rust
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgReportOfflineSale {
@@ -404,10 +404,156 @@ Su principal función es **agrupar** y **consolidar** la información de ventas 
 También **reduce el tráfico de red**, actuando como un filtro local: sólo reenvía información consolidada o ventas de alto riesgo, en lugar de cada transacción individual.
 Además, cada subservidor implementa un mecanismo de **elección de líder (algoritmo Bully)**, de modo que si el líder actual de una región cae, otro nodo candidato (tendrá dos réplicas) pueda asumir automáticamente la coordinación, manteniendo disponibilidad y continuidad del servicio.
 
+En su funcionamiento cotidiano, cumple múltiples tareas:
+- **Atiende estaciones online**, procesando en tiempo real las solicitudes de carga (`MsgPaymentRequest`).
+- **Gestiona riesgo** mediante los valores `soft_limit` y `hard_limit`:
+  - Las ventas dentro de la “Zona Segura” (por debajo del `soft_limit`) se aprueban localmente.
+  - Las ventas en la “Zona de Riesgo” (entre `soft_limit` y `hard_limit`) requieren confirmación sincrónica del servidor central.
+  - Las que superan el `hard_limit` son rechazadas directamente.
+- **Minimiza mensajes** implementando un sistema de **bulk híbrido**:
+  - **Bulk por umbral de gasto**: si el total no reportado de una tarjeta supera un valor umbral (por ejemplo, $500), se envía un `MsgReportBulk` inmediato al servidor central para cerrar la ventana de riesgo.
+  - **Bulk por timeout**: cada cierto intervalo (por ejemplo, 1 minuto), se envía otro `MsgReportBulk` con los gastos restantes no reportados, garantizando la **consistencia eventual** del sistema.
+- **Sincroniza ventas offline**, procesando `MsgReportOfflineSale` de las estaciones, verificando mediante `timestamp` e `id` que no existan duplicados (idempotencia).
+
 La arquitectura del subservidor también sigue el patrón **Oreja/Cerebro**:
-- La Oreja escucha las conexiones entrantes de las estaciones por TCP.
-- El Cerebro (RegionalCoordinator) maneja la lógica de validación, cacheo y comunicación con el servidor central.
-Ambos se ejecutan en paralelo, permitiendo manejar múltiples estaciones concurrentemente sin bloqueos
+- **Rol de servidor**: escucha conexiones entrantes de estaciones mediante un `TcpListener` (por ejemplo, en el puerto 7000). Por cada conexión aceptada, crea un actor `StationConnection` que administra esa estación, transformando los mensajes de red en mensajes Actix para el “Cerebro” (`RegionalCoordinator`). Este modelo implementa el patrón “Handler por Conexión”.
+- **Rol de cliente**: mantiene una conexión **TCP persistente saliente** hacia el puerto unificado del Servidor Central (por ejemplo, 8000). Apenas se conecta, envía un `HandshakeMsg` identificándose como `ClientType::Subserver`. La gestión de esta conexión se realiza por medio de un actor independiente (`CentralConnection`), que maneja el tráfico sin bloquear el `RegionalCoordinator`.
+
+## Estado interno
+```rust
+#[derive(Clone, Debug)]
+pub struct FullCardData {
+    pub company_id: usize,
+    pub individual_limit_price: u64,
+    pub company_global_limit_price: u64,
+    pub soft_limit_price: u64,
+    pub hard_limit_price: u64,
+    pub last_known_global_spent: u64,
+}
+
+struct Subservidor {
+    id: u32,
+    central_server_addr: SocketAddr,
+    map: HashMap<u32, (String, SocketAddr)>,
+    card_cache: HashMap<usize, FullCardData>,
+    unreported_spent: HashMap<usize, u64>, // gasto no reportado por tarjeta
+    last_station_sale_timestamp: HashMap<u32, u64>, // idempotencia de sync offline
+    is_leader: bool,
+    pending_risk_checks: HashMap<(u32, u64), MsgPaymentRequest>, // (station_id, tid)
+    leader_id: u32,
+    active_stations: HashMap<u32, Addr<StationConnection>>, // orejas activas
+}
+```
+La estructura mantiene:
+- Caché local de tarjetas (`card_cache`) con límites y consumos conocidos.
+- Registro de gastos aún no reportados (`unreported_spent`) para enviar en bulk.
+- Mapa de timestamps de ventas offline (`last_station_sale_timestamp`) para evitar duplicaciones.
+- Seguimiento del líder actual y candidatos (`leader_id`, `is_leader`).
+- Conjunto de estaciones conectadas (`active_stations`), gestionadas por actores `StationConnection`.
+
+## Mensajes que recibe
+**Desde Estación -> Subservidor**
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgPaymentRequest {
+    pub station_id: u32,
+    pub card_id: usize,
+    pub amount_price: u64,
+    pub transaction_id: u64,
+}
+```
+Cuando una estación solicita una venta:
+1. Busca la tarjeta en la caché (`card_cache`).
+2. Calcula el gasto estimado (suma del gasto global, el no reportado y el actual).
+3. Si está por debajo del `soft_limit`, aprueba y acumula el monto en unreported_spent.
+4. Si cae entre `soft_limit` y `hard_limit`, guarda la solicitud en `pending_risk_checks` y envía un `MsgBalanceCheckQuery` al servidor central.
+5. Si excede el `hard_limit`, rechaza la venta.
+
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgReportOfflineSale {
+    pub station_id: u32,
+    pub sale: OfflineSale,
+}
+```
+Cuando una estación se reconecta y reporta ventas offline:
+1. Compara el `timestamp` del reporte con `last_station_sale_timestamp` para garantizar idempotencia.
+2. Si la venta es nueva, actualiza el timestamp, la suma a `unreported_spent` y responde con un `MsgSyncAck` (confirmando recepción y actualización de caché).
+
+**Desde Servidor Central -> Subservidor**
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgGlobalCacheUpdate {
+    pub card_id: usize,
+    pub data: FullCardData,
+}
+```
+Actualiza la caché local de la tarjeta (`card_cache`), refrescando límites y saldos.
+```rust
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+pub struct MsgBalanceCheckResponse {
+    pub card_id: usize,
+    pub transaction_id: u64,
+    pub station_id: u32,
+    pub approved: bool,
+    pub reason: Option<String>,
+    pub updated_cache_data: Option<FullCardData>,
+}
+```
+Responde a consultas de riesgo.
+El Subservidor busca la venta pendiente en `pending_risk_checks`, la elimina y notifica a la estación correspondiente con un `MsgPaymentResponse`.
+
+**Desde otros Subservidores (coordinación de alta disponibilidad)**
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgElection(u32);
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgOk(u32);
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgCoordinator {
+    pub leader_id: u32,
+}
+```
+Mensajes internos del **algoritmo Bully**:
+- Si el subservidor detecta la caída del líder, envía `MsgElection` a todos con ID mayor.
+- Si no recibe respuesta, se autoproclama líder y envía `MsgCoordinator` a los demás y al servidor central.
+
+**Hearbeats**
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgPing { pub sender_id: u32 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgPong { pub sender_id: u32 }
+```
+Los subservidores envían `Ping` periódicos y esperan `Pong` para detectar caídas de líderes o réplicas.
+
+## Mensajes que envía
+**A Estaciones**
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgPaymentResponse {
+    pub transaction_id: u64,
+    pub card_id: usize,
+    pub approved: bool,
+    pub reason: Option<String>,
+    pub cache_data: Option<StationCardCache>,
+}
+```
+Devuelve la aprobación o rechazo de la venta, junto con la caché actualizada si hubo cambios.
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgSyncAck {
+    pub card_id: usize,
+    pub cache_data: Option<StationCardCache>,
+}
+```
 
 
 ---
@@ -441,6 +587,7 @@ Ambos se ejecutan en paralelo, permitiendo manejar múltiples estaciones concurr
 
 
 ---
+
 
 
 
