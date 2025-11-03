@@ -1,6 +1,6 @@
 # TP 2 - PROGRAMACION CONCURRENTE
 ```
-TP grupal | Catedra Deymonnaz | 2c2025
+TP grupal: Arrustrados | Catedra Deymonnaz | 2c2025
 ```
 # Datos de los alumnos
 - **Nombre**: Joaquin Embon
@@ -102,7 +102,7 @@ Cada nivel de la arquitectura utiliza un protocolo de transporte y aplicación a
 - **Payload (Framing)**: NDJSON (Newline Delimited JSON). Cada mensaje JSON se envía como una sola línea, terminado en un carácter **\n**.
 - La **serialización** de los mensajes se realiza mediante **Serde**, utilizando un formato binario eficiente para minimizar el tráfico.
 
-## Herramientas de COncurrencia Distribuida
+## Herramientas de Concurrencia Distribuida
 El diseño utiliza dos herramientas de concurrencia distribuida vistas en la cátedra para cumplir con los requisitos del TP:
 1. **Elección de Líder (Algoritmo Bully)**: Utilizado por los **Subservidores** para asegurar la Alta Disponibilidad (HA). Si el líder regional (el `candidato_a_subservidor` con el ID más alto) se cae, se inicia una elección. El ganador se anuncia con un mensaje `MsgCoordinator`. Se asume el riesgo conocido de **Split-Brain**.
 2. **Exclusión Mutua (Algoritmo Centralizado)**: Utilizado por el **Servidor Central** para proteger la modificación de límites. El Servidor Central actúa como el **único coordinador**. Los **Administradores** deben solicitarle un `MsgAdminRequestLock` sobre un `LockedResource` (tarjeta o compañía) antes de poder enviar un `MsgAdminUpdateLimit`.
@@ -120,6 +120,16 @@ En conjunto, el diseño logra un equilibrio entre eficiencia, disponibilidad y r
 
 # Entidades del sistema
 
+## Surtidor (Pump)
+### Finalidad general
+El Surtidor es el punto de entrada de una transacción de combustible. Representa físicamente la manguera/terminal donde un conductor pasa la tarjeta y pide cargar combustible. Su responsabilidad es tomar los datos de la venta (tarjeta, tipo de combustible, litros) y consultar a la Estación si la operación puede aprobarse o debe ser rechazada. No toma decisiones de límite ni de saldo: delega esa lógica en la Estación. Vive en el mismo proceso que la Estación y se comunica con ella mediante mensajes Actix.
+### Estado interno
+```rust
+struct Surtidor {
+    id: u32, 
+    station_actor: Addr<Estacion>,// Dirección actix para comunicarse con la Estación
+}
+```
 
 ---
 
@@ -152,6 +162,7 @@ En conjunto, el diseño logra un equilibrio entre eficiencia, disponibilidad y r
 
 
 ---
+
 
 
 
