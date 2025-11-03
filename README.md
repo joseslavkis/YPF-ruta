@@ -164,6 +164,7 @@ pub struct Fuel {
 }
 ```
 Destino: Surtidor -> Estación.
+
 Cuándo se manda: cuando un cliente presenta la tarjeta e intenta iniciar una carga.
 Propósito: pedir autorización de pago para `card_id` por `liters` litros del combustible `fuel`.
 
@@ -419,6 +420,7 @@ Esto garantiza consistencia eventual sin perder ventas aunque la conexión vuelv
 
 
 ---
+
 
 
 
