@@ -289,6 +289,7 @@ pub struct MsgSyncAck {
 }
 ```
 Esto llega cuando la estación, después de volver online, le reporta ventas atrasadas al subservidor.
+
 Acciones:
 - Borra la venta correspondiente del `offline_buffer` una vez que recibió el ACK.
 - Si viene `cache_data`, vuelve a actualizar la caché local de esa tarjeta.
@@ -421,6 +422,7 @@ Esto garantiza consistencia eventual sin perder ventas aunque la conexión vuelv
 
 
 ---
+
 
 
 
