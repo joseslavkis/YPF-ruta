@@ -166,6 +166,7 @@ pub struct Fuel {
 Destino: Surtidor -> Estación.
 
 Cuándo se manda: cuando un cliente presenta la tarjeta e intenta iniciar una carga.
+
 Propósito: pedir autorización de pago para `card_id` por `liters` litros del combustible `fuel`.
 
 Fijate el detalle importante: el mensaje incluye `pump_addr`. Eso permite que la Estación responda a ese Surtidor en particular de manera asíncrona, incluso si hay varios surtidores pidiendo a la vez. Esto demuestra que estamos pensando concurrencia.
@@ -420,6 +421,7 @@ Esto garantiza consistencia eventual sin perder ventas aunque la conexión vuelv
 
 
 ---
+
 
 
 
