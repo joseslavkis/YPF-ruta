@@ -1,6 +1,6 @@
 # TP 2 - PROGRAMACION CONCURRENTE
 ```
-TP grupal: Arrustrados | Catedra Deymonnaz | 2c2025
+TP grupal: Arrustrados | Cátedra Deymonnaz | 2c2025
 ```
 # Datos de los alumnos
 - **Nombre**: Joaquin Embon
@@ -628,6 +628,170 @@ Se elige el algoritmo bully para la elección **->** asumiendo el riesgo de **sp
 El mensaje coordinator se enviará también al servidor central así sabe donde enviar mensajes.
 
 
+## Servidor Central
+### Finalidad general
+El **Servidor Central** es el **cerebro** y la **fuente de verdad** del sistema. Mantiene los límites “oficiales” y la contabilidad global lo más actualizada posible.
+Funciones clave:
+- **Consolidación** de gastos: aplica los `MsgReportBulk` provenientes de subservidores.
+- **Punto de control de riesgo**: decide ventas en **zona de riesgo** (responde `MsgBalanceCheckQuery`).
+- **Interfaz de administración**: atiende consultas y **modificaciones de límites**.
+- **Coordinador de exclusión mutua**: administra **locks** sobre recursos (empresa o tarjeta) para garantizar que solo un admin modifique cada recurso a la vez.
+- **Topología**: recibe `MsgCoordinator` para enterarse de cambios de liderazgo regional y actualizar rutas.
+
+**Arquitectura de Red (Oreja de identificación unificada):**
+- **Oreja Unificada (único puerto, ej. :8000)**: un `TcpListener` acepta conexiones de **Admins** y **Subservidores** por el mismo puerto.
+- **Task de identificación por conexión**: tras `accept()`, lee un `HandshakeMsg { client_type, id }` para clasificar el cliente.
+- **Handlers por tipo**: según el handshake, crea un actor **AdminConnection** o **SubserverConnection**, y les cede el `TcpStream`.
+- **Cerebro (ServidorCentral)**: actor principal con estado/lógica. Solo habla con los Handlers (no maneja sockets directamente).
+
+### Estado interno
+```rust
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+
+#[derive(Clone, Debug)]
+pub struct CentralCardData {
+    pub company_id: usize,
+    pub individual_limit_price: u64,
+    pub current_spent: u64,
+    pub soft_limit: u64,
+    pub hard_limit: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct CentralCompanyData {
+    pub global_limit_price: u64,
+    pub current_global_spent: u64,
+    pub cards_in_company: HashSet<usize>,
+}
+
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
+pub enum LockedResource {
+    Company(usize),
+    Card(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct LockRequest {
+    pub admin_id: u32,
+}
+
+struct CentralServer {
+    // Identidad y topología
+    id: u32,
+    map: HashMap<u32, (String, SocketAddr)>, // subservers/admins conocidos
+
+    // Estado “oficial”
+    all_companies: HashMap<usize, CentralCompanyData>,
+    all_cards: HashMap<usize, CentralCardData>,
+
+    // Conexiones activas
+    active_subservers: HashMap<u32, Addr<SubserverConnection>>,
+    active_admins: HashMap<u32, Addr<AdminConnection>>,
+
+    // Exclusión mutua (locks a nivel aplicación)
+    locked_resources: HashMap<LockedResource, u32>,          // recurso -> admin_id
+    lock_wait_queue: HashMap<LockedResource, VecDeque<LockRequest>>, // cola FIFO
+}
+```
+Notas de diseño:
+- `all_cards` y `all_companies` son la **fuente de verdad**; los subservidores mantienen **cachés** derivadas.
+- `locked_resources` + `lock_wait_queue` implementan una **sección crítica coordinada** y **justa (FIFO)** por recurso.
+- `active_*` guardan las direcciones Actix de cada handler, para enviarles respuestas/eventos.
+
+### Mensajes que recibe
+**SUbservidor -> Central**
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgReportBulk {
+    pub bulks: HashMap<usize, u64>, // card_id -> monto_a_sumar
+}
+```
+Reacción: por cada `(card_id, delta)`:
+1. `all_cards[card_id].current_spent += delta`;
+2. `all_companies[company_id].current_global_spent += delta`;
+3. Opcional: si un límite queda cerca de `soft/hard`, puede generar **push de actualización** (`MsgGlobalCacheUpdate`) a subservidores.
+
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgBalanceCheckQuery {
+    pub card_id: usize,
+    pub transaction_id: u64,
+    pub station_id: u32,
+    pub amount_price: u64,
+}
+```
+**Reacción**: calcula si `current_spent + amount_price` viola `soft/hard`. Devuelve `MsgBalanceCheckResponse` con `approved` y, si cambió algo, `updated_cache_data`.
+
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgCoordinator {
+    pub leader_id: u32,
+    pub region_nodes: Vec<u32>,
+}
+```
+**Reacción**: actualiza la topología (quién es el líder regional) para futuras notificaciones o broadcasts.
+
+**Admin -> Central (consulta y exclusión mutua)**
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgAdminRequestData {
+    pub admin_id: u32,
+    pub company_id: usize,
+}
+```
+**Reacción**: arma y devuelve `MsgAdminDataResponse` (estado oficial de la compañía y sus tarjetas).
+
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgAdminRequestLock {
+    pub admin_id: u32,
+    pub resource: LockedResource,
+}
+```
+**Reacción**:
+- Si `resource` no está bloqueado **->** **otorga lock** a `admin_id`, envía `MsgAdminLockGranted`.
+- Si está bloqueado **->** encola `LockRequest{admin_id}` en `lock_wait_queue[resource]` y **responde denegado** o silencio (según política). Recomendación: enviar `MsgAdminLockDenied` con una razón amigable.
+
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgAdminUpdateLimit {
+    pub admin_id: u32,
+    pub resource: LockedResource,
+    pub new_limit: u64,
+}
+```
+**Reacción (sección crítica)**:
+- Verifica que `locked_resources[resource] == admin_id`.
+- Si **sí**: actualiza el límite en `all_cards` o `all_companies` según el recurso; **propaga** a subservidores con `MsgGlobalCacheUpdate` (las tarjetas afectadas) y responde `MsgAdminUpdateResponse { success: true }`.
+- Si **no**: responde `MsgAdminUpdateResponse { success: false, reason: Some("Lock no otorgado") }`.
+
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgAdminReleaseLock {
+    pub admin_id: u32,
+    pub resource: LockedResource,
+}
+```
+**Reacción (liberación & próxima espera)**:
+- Si el lock es del `admin_id`, libera `locked_resources[resource]`.
+- Si hay espera en `lock_wait_queue[resource]`, **asigna lock** al **primer** admin de la cola (FIFO) y le envía `MsgAdminLockGranted`.
+
+**Handshake (común a Admin/Subserver)**
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct HandshakeMsg {
+    pub client_type: ClientType, // Admin | Subserver
+    pub id: u32,
+}
+```
+**Reacción**: el **Task de identificación** crea el handler correspondiente y registra la sesión en `active_admins` o `active_subservers`.
+
+
+
+
+
+
 
 
 
@@ -662,6 +826,7 @@ El mensaje coordinator se enviará también al servidor central así sabe donde 
 
 
 ---
+
 
 
 
