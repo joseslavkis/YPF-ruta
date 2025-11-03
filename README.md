@@ -32,33 +32,33 @@ La arquitectura adopta de forma general el patrón **Oreja/Cerebro** (o Conector
 - **El Cerebro** es el actor principal que contiene el estado y la lógica de negocio (Station, SubServer, CentralServer, Administrator), recibiendo los mensajes de la **Oreja** y procesándolos dentro del modelo Actix.
 Este patrón se repite en todas las entidades que interactúan por red, separando la lógica de red de la de aplicación y evitando bloqueos o condiciones de carrera.
 - **La Oreja** es el componente encargado de escuchar conexiones de red mediante sockets TCP o UDP, es un task asíncrono (ej. tokio::spawn). Su única función es ser un "pasamanos":
-  1. **Escuchar (Red -> Cerebro)**: Lee datos del TcpStream, los deserializa (JSON) y los envía al Cerebro (su Addr<Actor>) como un mensaje Actix.
-  2. **Hablar (Cerebro -> Red)**: Recibe mensajes Actix del Cerebro, los serializa (JSON) y los escribe en el TcpStream.
+1. **Escuchar (Red -> Cerebro)**: Lee datos del TcpStream, los deserializa (JSON) y los envía al Cerebro (su Addr<Actor>) como un mensaje Actix.
+2. **Hablar (Cerebro -> Red)**: Recibe mensajes Actix del Cerebro, los serializa (JSON) y los escribe en el TcpStream.
  
 ## Estructura jerárquica del sistema
 El sistema está compuesto por cinco niveles jerárquicos principales, cada uno representado por una entidad o conjunto de actores:
-  1. **Surtidor (Pump)**: Es el punto de entrada de una transacción.
+1. **Surtidor (Pump)**: Es el punto de entrada de una transacción.
   Vive dentro del mismo proceso que su estación.
   Su única función es recibir los datos de la venta y consultar a la estación si el pago debe aprobarse o rechazarse.
   Se comunica exclusivamente mediante mensajes Actix con su estación de servicio.
-  2. **Estación de Servicio (Station)**: Es el nodo de borde y la interfaz entre los surtidores y el subservidor regional.
+2. **Estación de Servicio (Station)**: Es el nodo de borde y la interfaz entre los surtidores y el subservidor regional.
   - En **modo online**, reenvía las solicitudes de pago hacia su subservidor y devuelve las respuestas a los surtidores.
   - En **modo offline**, valida las transacciones localmente usando una **caché de límites de tarjetas** y guarda las ventas en un **buffer offline** hasta recuperar la conexión.
   - Al reconectarse, sincroniza las ventas pendientes para mantener la consistencia eventual.
   - Su diseño permite que cada estación pueda operar de forma autónoma durante cortes de conectividad.
-  3. **Subservidor (Coordinador Regional, SubServer)**: Actúa como intermediario entre un conjunto de estaciones cercanas (es el líder de su grupo de estaciones) y el servidor central.
+3. **Subservidor (Coordinador Regional, SubServer)**: Actúa como intermediario entre un conjunto de estaciones cercanas (es el líder de su grupo de estaciones) y el servidor central.
   - Recibe solicitudes de pago y valida los montos según umbrales (**soft y hard limit**).
   - Mantiene una caché regional de los límites y saldos de cada tarjeta y empresa.
   - Consolida los reportes de sus estaciones y los envía periódicamente al servidor central mediante un **modelo híbrido de “bulk por umbral” y “bulk por tiempo”**, minimizando el tráfico de red.
   - Participa en el **algoritmo Bully** para elección de líder ante fallas del coordinador actual.
   Su arquitectura de red dual (servidor para estaciones, cliente del servidor central) permite balancear disponibilidad y eficiencia.
-  4. **Servidor Central (Central Server)**: Es la fuente de verdad del sistema y el coordinador global.
+4. **Servidor Central (Central Server)**: Es la fuente de verdad del sistema y el coordinador global.
   - Mantiene el estado completo de límites, gastos y bloqueos.
   - Consolida la información recibida de los subservidores.
   - Gestiona la **exclusión mutua centralizada**, garantizando que solo un administrador a la vez pueda modificar los límites de una misma empresa o tarjeta.
   - Atiende consultas y solicitudes de los administradores, enviando actualizaciones hacia los subservidores cuando se modifican límites o saldos.
   - Utiliza un único puerto de entrada con un **listener unificado**, que identifica dinámicamente si la conexión proviene de un subservidor o un administrador.
-  5. **Administrador (Administrator)**: Representa al usuario humano del sistema.
+5. **Administrador (Administrator)**: Representa al usuario humano del sistema.
   - Se comunica exclusivamente con el servidor central mediante TCP persistente.
   - Puede consultar el estado de las cuentas y modificar límites, previa obtención de un **lock** sobre el recurso correspondiente (empresa o tarjeta).
   - Utiliza el mismo patrón de Oreja/Cerebro (en este caso **Cerebro/Conector**) para separar la lógica de interfaz de usuario y la comunicación de red.
@@ -66,9 +66,9 @@ El sistema está compuesto por cinco niveles jerárquicos principales, cada uno 
 ## Flujo general de comunicación
 ```
 Cliente (tarjeta) 
-    \u2193
+    **↓**
 Surtidor
-    \u2193
+    **↓**
 Estación
     \u2193
 Subservidor Regional
@@ -114,3 +114,4 @@ Administrador
 
 
 ---
+
