@@ -171,7 +171,7 @@ Fijate el detalle importante: el mensaje incluye `pump_addr`. Eso permite que la
 - **Transporte**: la comunicación Surtidor <-> Estación es toda interna al proceso, usando el runtime de Actix; no se abre ningún socket ni se usa TCP/UDP.
 - **Protocolo de aplicación**: mensajes (`MsgAskForSale`, `MsgFinalDecision`) son structs de Rust que implementan `actix::Message`.
 Esto cumple con el modelo de actores de la materia: un actor procesa un mensaje a la vez, evitando condiciones de carrera dentro de su propio estado.
-###Casos de interés
+### Casos de interés
 - Caso feliz:
   1. Cliente pasa la tarjeta.
   2. Surtidor envía `MsgAskForSale` a la Estación.
@@ -189,8 +189,203 @@ Esto cumple con el modelo de actores de la materia: un actor procesa un mensaje 
 - Concurrencia / simultaneidad:
 Si dos clientes distintos están usando dos surtidores distintos al mismo tiempo, cada Surtidor manda su propio `MsgAskForSale` con su propia `pump_addr`. Entonces la Estación puede manejar múltiples pedidos concurrentes y responder a cada uno sin mezclar aprobaciones. Esto es clave para el TP porque demuestra que el diseño contempla concurrencia real entre actores.
 
---
+
 ## Estación
+### Finalidad general
+La Estación es el “cerebro local” y el nodo de borde entre los surtidores físicos y la red. Coordina todos los surtidores que tiene conectados localmente (que viven en el mismo proceso) y se comunica con el subservidor regional a través de la red. Su responsabilidad crítica es gestionar el estado **online/offline**:
+- En modo **online**, actúa como un proxy: reenvía solicitudes de pago al subservidor y devuelve la respuesta al surtidor. Además, va actualizando su caché local con datos frescos enviados por el subservidor, para estar preparada ante una caída de conexión.
+- En modo **offline**, actúa de forma autónoma: toma decisiones de aprobación basadas en una caché conservadora de límites y de gasto, guarda todas las ventas aprobadas en un **buffer local** y pospone la sincronización hasta que vuelve la conectividad. Esta es la base del **comportamiento AP** (alta disponibilidad aunque haya particiones de red). 
+
+También sigue el patrón “Oreja/Cerebro”:
+- La **Oreja** es un thread/actor que maneja el socket TCP hacia el subservidor: envía solicitudes y recibe respuestas de red o notificaciones de estado (“me desconecté”, “volvimos”).
+- El **Cerebro** es el actor principal de la Estación (en Actix) que mantiene el estado interno, decide qué aprobar y a qué surtidor responder.
+### Estado interno
+Primero definimos estructuras auxiliares que la estación mantiene para poder operar incluso estando aislada:
+```rust
+#[derive(Clone, Debug)]
+pub struct StationCardCache {
+    pub soft_limit_price: u64,
+    pub hard_limit_price: u64,
+    // gasto global más reciente que el servidor central reportó para esta tarjeta
+    pub last_known_global_spent: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct OfflineSale {
+    pub card_id: usize,
+    pub price_amount: u64,
+    pub timestamp: u64,         // cuándo ocurrió la venta
+    pub approval_reason: String // "BlindApproval", "LocalCacheOk", etc.
+}
+```
+La estructura principal de la Estación:
+```rust
+struct Estacion {
+    id: u32,
+    // a qué subservidor estoy asociada
+    subserver_addr: SocketAddr,
+    // mapa de subservidores candidatos / réplicas (para failover regional)
+    map: HashMap<u32, (String, SocketAddr)>,
+    // ¿tengo conexión activa con el subservidor líder?
+    is_online: bool,
+    // ventas hechas mientras estoy offline y todavía no sincronizadas
+    offline_buffer: Vec<OfflineSale>,
+    // gasto acumulado OFFLINE en esta sesión por tarjeta
+    current_offline_session_spent: HashMap<usize, u64>,
+    // caché local de info de cada tarjeta para poder decidir sin preguntar a la red
+    card_cache: HashMap<usize, StationCardCache>,
+    // contador interno para generar transaction_id únicos
+    transaction_counter: u64,
+    // correlación entre transaction_id -> surtidor que hizo el pedido
+    pending_requests: HashMap<u64, Addr<Pump>>,
+}
+```
+Detalles importantes del estado:
+- `is_online` la setea la Oreja. Si la conexión con el subservidor cae, pasa a *false*. Cuando vuelve, vuelve a *true*.
+- `card_cache` se alimenta con datos que llegan desde el subservidor (límites y gasto conocido más reciente). Esto permite que la estación no “invente” límites cuando está offline, sino que use la última foto confiable.
+- `current_offline_session_spent` trackea cuánto se gastó localmente en esta desconexión por cada tarjeta, para no pasarse del límite blando.
+- `offline_buffer` guarda todas las ventas aprobadas estando offline. Cuando la conexión vuelve, ese buffer se drena y se reporta venta por venta al subservidor, con ACK por cada una, para no perder ventas aunque nos volvamos a caer en el medio.
+## Mensajes que recibe
+1. Desde un Surtidor -> Estación (Actix interno)
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgAskForSale {
+    pub card_id: usize,
+    pub liters: f64,
+    pub fuel: Fuel,
+    pub pump_addr: Addr<Pump>, // a qué surtidor hay que contestarle
+}
+```
+Al recibir este mensaje:
+- Calcula `price_amount = liters * fuel.price_per_liter`.
+- Si `is_online == true`: le pide a la Oreja que mande un `MsgPaymentRequest` (vía TCP) al subservidor.
+  - Se genera un `transaction_id` único (`transaction_counter += 1`)
+  - Se guarda `pending_requests[tid] = pump_addr` para poder matchear la respuesta más tarde.
+- Si `is_online == false`: entra en modo offline (ver Casos de interés más abajo).
+2. Desde el Subservidor -> Estación (respuesta a una venta online)
+```rust
+pub struct MsgPaymentResponse {
+    transaction_id: u64,
+    card_id: usize,
+    pump_addr: Addr<Pump>,
+    approved: bool,
+    reason: Option<String>,
+    cache_data: Option<StationCardCache>,
+}
+```
+Acciones al recibirlo:
+- Busca el `transaction_id` en `pending_requests` para recuperar a qué surtidor hay que contestar.
+- Le reenvía a ese surtidor un `MsgFinalDecision { approved, reason }`.
+- Si `cache_data` viene con información nueva de la tarjeta, actualiza `card_cache[card_id]` con esos límites/gasto. Eso refresca el conocimiento local de la estación en caliente.
+3. Desde el Subservidor -> Estación (sync de ventas offline ya procesadas)
+```rust
+pub struct MsgSyncAck {
+    card_id: usize,
+    cache_data: Option<StationCardCache>,
+}
+```
+Esto llega cuando la estación, después de volver online, le reporta ventas atrasadas al subservidor.
+Acciones:
+- Borra la venta correspondiente del `offline_buffer` una vez que recibió el ACK.
+- Si viene `cache_data`, vuelve a actualizar la caché local de esa tarjeta.
+4. Desde la Oreja -> Estación (cambios de conectividad)
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgConnectionLost;
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgConnectionRestored;
+```
+- `MsgConnectionLost`: marca `is_online = false`.
+- `MsgConnectionRestored`: marca `is_online = true`, resetea `current_offline_session_spent`, y dispara el vaciado del `offline_buffer` reportando venta por venta al subservidor (con espera de ACK por cada una).
+### Mensajes que envía
+1. Estación -> Surtidor (Actix interno)
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgFinalDecision {
+    pub approved: bool,
+    pub reason: Option<String>,
+}
+```
+Se lo envía al surtidor dueño del pedido original, para decirle “Aprobado” o “Rechazado” y opcionalmente por qué.
+2. Estación -> Subservidor (venta online normal)
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgPaymentRequest {
+    pub station_id: u32,
+    pub card_id: usize,
+    pub amount_price: u64,
+    pub transaction_id: u64,
+}
+```
+Esto viaja por TCP. Representa “esta estación está intentando cobrarle este monto a esta tarjeta en esta transacción concreta”.
+El `transaction_id` permite correlacionar luego la respuesta `MsgPaymentResponse` con el surtidor correcto.
+3. Estación -> Subservidor (venta offline acumulada que se está subiendo al volver online)
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgReportOfflineSale {
+    pub station_id: u32,
+    pub sale: OfflineSale,
+}
+```
+Se usa al salir del modo aislado. Se envía cada venta atrasada del `offline_buffer`, una por una, y se espera un ACK (`MsgSyncAck`) antes de borrar esa venta del buffer local para no perderla si la conexión se corta de nuevo a mitad de la sincronización.
+### Protocolos de transporte y de aplicación
+- **Estación <-> Surtidor**: comunicación interna a proceso usando Actix. No hay sockets; son mensajes entre actores. Esto garantiza exclusión de acceso al estado interno porque cada actor procesa de a un mensaje a la vez.
+- **Estación <-> Subservidor**: comunicación por **TCP** usando mensajes serializados (`serde`).
+  - TCP se elige sobre UDP porque no podemos darnos el lujo de perder una autorización de venta ni perder una venta del `offline_buffer`.
+  - El framing es del estilo “largo + payload serializado”, para poder parsear mensajes individuales.
+La Estación también recibe eventos de conectividad desde la Oreja, que es quien mantiene el socket. Ese es el patrón Oreja/Cerebro aplicado localmente.
+### Casos de interés (felices y fallas)
+### Caso 1: ONLINE con múltiples surtidores al mismo tiempo (concurrencia + correlación)
+1. Dos surtidores distintos envían `MsgAskForSale` casi en simultáneo.
+2. La Estación genera `tid=1` y `tid=2`, los guarda en `pending_requests` junto con la Addr de cada surtidor.
+3. Envía dos `MsgPaymentRequest` por TCP al subservidor.
+4. El subservidor puede responder primero al `tid=2` y después al `tid=1` (no necesariamente en orden).
+5. Cuando llega `MsgPaymentResponse { transaction_id: 2, approved: true }`, la Estación mira `pending_requests[2]` y le manda `MsgFinalDecision(approved: true)` al surtidor correcto.
+6. Luego hace lo mismo con tid=1.
+Esto demuestra que la Estación soporta concurrencia real y puede distinguir respuestas cruzadas. 
+
+### Caso 2: OFFLINE (tarjeta desconocida)
+1. `is_online == false`.
+2. Llega `MsgAskForSale`. La tarjeta NO está en `card_cache`.
+3. El TP asume que el riesgo en este caso es “despreciable”, así que aprobamos a ciegas.
+4. Creamos un `OfflineSale { approval_reason: "BlindApproval", ... }`.
+5. Guardamos esa venta en `offline_buffer`.
+6. Respondemos al surtidor con `MsgFinalDecision(approved: true)`.
+Acá damos disponibilidad máxima aunque no tengamos confirmación central. 
+
+### Caso 3: OFFLINE (tarjeta conocida, aprobada con “airbag local”)
+1. La tarjeta sí está en `card_cache` con `soft_limit_price`, `hard_limit_price` y `last_known_global_spent`.
+2. Calculamos el “gasto estimado” sumando:
+  - lo que sabemos que llevaba gastado (`last_known_global_spent`),
+  - lo gastado en esta desconexión (`current_offline_session_spent`),
+  - más el monto actual (`price_amount`).
+3. Si ese estimado sigue debajo del `soft_limit_price`, aprobamos.
+4. Guardamos la venta en `offline_buffer` con `approval_reason: "LocalCacheOk"`.
+5. Actualizamos `current_offline_session_spent` para esa tarjeta.
+6. Respondemos `MsgFinalDecision(approved: true)` al surtidor.
+Esto actúa como un “airbag”: permitimos gastar hasta cierto margen sin conexión, pero no ilimitado. 
+
+### Caso 4: OFFLINE (tarjeta conocida, rechazo por límite local)
+1. Igual que el caso anterior, pero el monto actual hace que el estimado supere el `soft_limit_price`.
+2. Rechazamos localmente.
+3. Respondemos `MsgFinalDecision(approved: false, reason: "Límite local excedido")`.
+Así evitamos que una tarjeta queme gasto infinito aprovechando la desconexión. 
+
+### Caso 5: Recuperación cuando vuelve la conexión (vuelta a ONLINE)
+1. La Oreja detecta reconexión y le manda `MsgConnectionRestored` al actor Estación.
+2. La Estación pone `is_online = true`, limpia `current_offline_session_spent` (empieza una nueva sesión).
+3. Empieza a drenar `offline_buffer`: por cada venta manda `MsgReportOfflineSale` al subservidor y espera un ACK (`MsgSyncAck`) antes de borrar esa venta del buffer local.
+4. Al mismo tiempo, puede recibir `cache_data` nuevos para las tarjetas afectadas, refrescando la `card_cache`.
+Esto garantiza consistencia eventual sin perder ventas aunque la conexión vuelva y se vuelva a caer durante la sincronización.
+
+
+
+
 
 ---
 
@@ -223,6 +418,7 @@ Si dos clientes distintos están usando dos surtidores distintos al mismo tiempo
 
 
 ---
+
 
 
 
