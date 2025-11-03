@@ -32,8 +32,8 @@ La arquitectura adopta de forma general el patrón **Oreja/Cerebro** (o Conector
 - **El Cerebro** es el actor principal que contiene el estado y la lógica de negocio (Station, SubServer, CentralServer, Administrator), recibiendo los mensajes de la **Oreja** y procesándolos dentro del modelo Actix.
 Este patrón se repite en todas las entidades que interactúan por red, separando la lógica de red de la de aplicación y evitando bloqueos o condiciones de carrera.
 - **La Oreja** es el componente encargado de escuchar conexiones de red mediante sockets TCP o UDP, es un task asíncrono (ej. tokio::spawn). Su única función es ser un "pasamanos":
-1. **Escuchar (Red -> Cerebro)**: Lee datos del TcpStream, los deserializa (JSON) y los envía al Cerebro (su Addr<Actor>) como un mensaje Actix.
-2. **Hablar (Cerebro -> Red)**: Recibe mensajes Actix del Cerebro, los serializa (JSON) y los escribe en el TcpStream.
+  1. **Escuchar (Red -> Cerebro)**: Lee datos del TcpStream, los deserializa (JSON) y los envía al Cerebro (su Addr<Actor>) como un mensaje Actix.
+  2. **Hablar (Cerebro -> Red)**: Recibe mensajes Actix del Cerebro, los serializa (JSON) y los escribe en el TcpStream.
  
 ## Estructura jerárquica del sistema
 El sistema está compuesto por cinco niveles jerárquicos principales, cada uno representado por una entidad o conjunto de actores:
@@ -130,6 +130,44 @@ struct Surtidor {
     station_actor: Addr<Estacion>,// Dirección actix para comunicarse con la Estación
 }
 ```
+Este estado mínimo es suficiente: el surtidor sabe quién es (`id`) y sabe a qué Estación reporta (`station_actor`).
+### Mensajes que recibe
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgFinalDecision {
+    pub approved: bool,
+    pub reason: Option<String>, // si fue rechazado, por qué
+}
+```
+Origen: Estación -> Surtidor.
+Comportamiento:
+- Si `approved == true`, el surtidor procede con la carga y muestra “Venta aprobada”.
+- Si `approved == false`, aborta la operación localmente y muestra “Venta rechazada” junto con `reason` si existe.
+El Surtidor no valida nada acá, solo actúa según la respuesta.
+### Mensajes que envía
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgAskForSale {
+    pub card_id: usize,
+    pub liters: f64,
+    pub fuel: Fuel,
+    pub pump_addr: Addr<Pump>, // para que la Estación sepa a qué surtidor responder
+}
+
+#[derive(Debug, Clone)]
+pub struct Fuel {
+    pub fuel_type: String,
+    pub price_per_liter: f64,
+}
+```
+Destino: Surtidor -> Estación.
+Cuándo se manda: cuando un cliente presenta la tarjeta e intenta iniciar una carga.
+Propósito: pedir autorización de pago para `card_id` por `liters` litros del combustible `fuel`.
+
+Fijate el detalle importante: el mensaje incluye `pump_addr`. Eso permite que la Estación responda a ese Surtidor en particular de manera asíncrona, incluso si hay varios surtidores pidiendo a la vez. Esto demuestra que estamos pensando concurrencia.
+
 
 ---
 
@@ -162,6 +200,7 @@ struct Surtidor {
 
 
 ---
+
 
 
 
