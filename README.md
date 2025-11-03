@@ -189,6 +189,7 @@ Esto cumple con el modelo de actores de la materia: un actor procesa un mensaje 
 - Concurrencia / simultaneidad:
 Si dos clientes distintos están usando dos surtidores distintos al mismo tiempo, cada Surtidor manda su propio `MsgAskForSale` con su propia `pump_addr`. Entonces la Estación puede manejar múltiples pedidos concurrentes y responder a cada uno sin mezclar aprobaciones. Esto es clave para el TP porque demuestra que el diseño contempla concurrencia real entre actores.
 
+--
 ## Estación
 
 ---
@@ -222,6 +223,7 @@ Si dos clientes distintos están usando dos surtidores distintos al mismo tiempo
 
 
 ---
+
 
 
 
