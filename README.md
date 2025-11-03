@@ -419,7 +419,7 @@ La arquitectura del subservidor también sigue el patrón **Oreja/Cerebro**:
 - **Rol de servidor**: escucha conexiones entrantes de estaciones mediante un `TcpListener` (por ejemplo, en el puerto 7000). Por cada conexión aceptada, crea un actor `StationConnection` que administra esa estación, transformando los mensajes de red en mensajes Actix para el “Cerebro” (`RegionalCoordinator`). Este modelo implementa el patrón “Handler por Conexión”.
 - **Rol de cliente**: mantiene una conexión **TCP persistente saliente** hacia el puerto unificado del Servidor Central (por ejemplo, 8000). Apenas se conecta, envía un `HandshakeMsg` identificándose como `ClientType::Subserver`. La gestión de esta conexión se realiza por medio de un actor independiente (`CentralConnection`), que maneja el tráfico sin bloquear el `RegionalCoordinator`.
 
-## Estado interno
+### Estado interno
 ```rust
 #[derive(Clone, Debug)]
 pub struct FullCardData {
@@ -451,7 +451,7 @@ La estructura mantiene:
 - Seguimiento del líder actual y candidatos (`leader_id`, `is_leader`).
 - Conjunto de estaciones conectadas (`active_stations`), gestionadas por actores `StationConnection`.
 
-## Mensajes que recibe
+### Mensajes que recibe
 **Desde Estación -> Subservidor**
 ```rust
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -534,7 +534,7 @@ pub struct MsgPong { pub sender_id: u32 }
 ```
 Los subservidores envían `Ping` periódicos y esperan `Pong` para detectar caídas de líderes o réplicas.
 
-## Mensajes que envía
+### Mensajes que envía
 **A Estaciones**
 ```rust
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -554,6 +554,81 @@ pub struct MsgSyncAck {
     pub cache_data: Option<StationCardCache>,
 }
 ```
+Confirma la sincronización de ventas offline y permite a la estación vaciar su buffer local.
+
+**Al Servidor Central**
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgReportBulk {
+    pub bulks: HashMap<usize, u64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgBalanceCheckQuery {
+    pub card_id: usize,
+    pub transaction_id: u64,
+    pub station_id: u32,
+    pub amount_price: u64,
+}
+```
+Envía reportes acumulados (`MsgReportBulk`) o consultas de validación (`MsgBalanceCheckQuery`) en zona de riesgo.
+
+**A otros Subservidores**
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgCoordinator { pub leader_id: u32 }
+```
+Informa la nueva elección de líder.
+
+### Protocolos de transporte y de aplicación
+- **Interno (Orejas <-> Cerebro)**: `actix` (mensajes internos entre `StationConnection` y `RegionalCoordinator`).
+- **Estación <-> Subservidor**: TCP (mensajes serializados con `serde`), manejados por la Oreja de estación.
+- **Subservidor <-> Servidor Central**: TCP persistente, canal único para reportes y consultas.
+- **Subservidor <-> Subservidor**: TCP (mensajes de Bully) y UDP (para heartbeats).
+  
+En todos los casos se usa un framing binario (`len + payload`) y serialización `serde`.
+
+### Casos de interés
+### Caso 1 – Feliz (ONLINE, Zona Segura + Bulk por Umbral)
+1. Recibe `MsgPaymentRequest(card=123, amount=1000, tid=1)`.
+2. Calcula: `estimado = 2000 (last_known) + 400 (unreported) + 1000 (actual) = 3400`.
+3. `soft_limit = 10000`. -> (3400 < 10000) -> aprueba.
+4. Envía `MsgPaymentResponse(approved=true)` a la estación.
+5. Actualiza `unreported_spent[123]=1400`.
+6. Como `1400 >= THRESHOLD_REPORTE (1000)`, envía `MsgReportBulk({123:1400})` y resetea.
+
+### Caso 2 – Feliz (ONLINE, Zona Segura + Bulk por Timeout)
+1. Recibe un pago pequeño (100). `unreported_spent = 500 < 1000`.
+2. No se dispara envío inmediato.
+3. Tras 1 minuto, el timer de Actix (`ActMsgBulkTimeout`) dispara el envío.
+4. Se envía `MsgReportBulk({123:500})` y se resetea el acumulado.
+
+### Caso 3 – ONLINE (Zona de Riesgo)
+1. Recibe `MsgPaymentRequest(card=123, amount=9000, tid=2, station=55)`.
+2. Cae entre `soft_limit = 10000` y `hard_limit = 12000.`
+3. Guarda `(55,2)` en `pending_risk_checks`, no responde aún.
+4. Envía `MsgBalanceCheckQuery(card=123, tid=2)` al Central.
+5. Cuando llega `MsgBalanceCheckResponse(approved=true)`, responde a la estación con `MsgPaymentResponse(approved=true)` y elimina el pendiente.
+
+### Caso 4 – Sincronización Offline (Idempotencia)
+1. Recibe `MsgReportOfflineSale(station=55, ts=12345)`.
+2. `last_station_sale_timestamp[55] = 12300`.
+3. `12345 > 12300` **->** venta nueva.
+4. Actualiza timestamp, agrega al bulk y envía `MsgSyncAck`.
+
+### Caso 5 – Alta Disponibilidad (Caída de Líder, Algoritmo Bully)
+1. Subservidor (ID=99) deja de recibir pings del líder (ID=100).
+2. Su Oreja de HA envía `ActMsgLeaderFailed` al Cerebro.
+3. El Cerebro inicia elección: envía `MsgElection` a los subservidores con ID > 99.
+4. No hay respuestas **->** se autoproclama líder (`is_leader = true`, `leader_id = 99`).
+5. Envía `MsgCoordinator(leader_id = 99)` a los demás y al servidor central.
+6. Las estaciones actualizan `subserver_addr` y se reconectan al nuevo líder.
+
+Se elige el algoritmo bully para la elección **->** asumiendo el riesgo de **split-brain**.
+El mensaje coordinator se enviará también al servidor central así sabe donde enviar mensajes.
+
+
+
 
 
 ---
@@ -587,6 +662,7 @@ pub struct MsgSyncAck {
 
 
 ---
+
 
 
 
