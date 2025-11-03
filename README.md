@@ -248,7 +248,9 @@ Detalles importantes del estado:
 - `card_cache` se alimenta con datos que llegan desde el subservidor (límites y gasto conocido más reciente). Esto permite que la estación no “invente” límites cuando está offline, sino que use la última foto confiable.
 - `current_offline_session_spent` trackea cuánto se gastó localmente en esta desconexión por cada tarjeta, para no pasarse del límite blando.
 - `offline_buffer` guarda todas las ventas aprobadas estando offline. Cuando la conexión vuelve, ese buffer se drena y se reporta venta por venta al subservidor, con ACK por cada una, para no perder ventas aunque nos volvamos a caer en el medio.
+
 ## Mensajes que recibe
+
 1. Desde un Surtidor -> Estación (Actix interno)
 ```rust
 #[derive(Message)]
@@ -266,6 +268,7 @@ Al recibir este mensaje:
   - Se genera un `transaction_id` único (`transaction_counter += 1`)
   - Se guarda `pending_requests[tid] = pump_addr` para poder matchear la respuesta más tarde.
 - Si `is_online == false`: entra en modo offline (ver Casos de interés más abajo).
+
 2. Desde el Subservidor -> Estación (respuesta a una venta online)
 ```rust
 pub struct MsgPaymentResponse {
@@ -281,6 +284,7 @@ Acciones al recibirlo:
 - Busca el `transaction_id` en `pending_requests` para recuperar a qué surtidor hay que contestar.
 - Le reenvía a ese surtidor un `MsgFinalDecision { approved, reason }`.
 - Si `cache_data` viene con información nueva de la tarjeta, actualiza `card_cache[card_id]` con esos límites/gasto. Eso refresca el conocimiento local de la estación en caliente.
+
 3. Desde el Subservidor -> Estación (sync de ventas offline ya procesadas)
 ```rust
 pub struct MsgSyncAck {
@@ -293,6 +297,7 @@ Esto llega cuando la estación, después de volver online, le reporta ventas atr
 Acciones:
 - Borra la venta correspondiente del `offline_buffer` una vez que recibió el ACK.
 - Si viene `cache_data`, vuelve a actualizar la caché local de esa tarjeta.
+
 4. Desde la Oreja -> Estación (cambios de conectividad)
 ```rust
 #[derive(Message)]
@@ -316,6 +321,7 @@ pub struct MsgFinalDecision {
 }
 ```
 Se lo envía al surtidor dueño del pedido original, para decirle “Aprobado” o “Rechazado” y opcionalmente por qué.
+
 2. Estación -> Subservidor (venta online normal)
 ```rust
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -328,6 +334,7 @@ pub struct MsgPaymentRequest {
 ```
 Esto viaja por TCP. Representa “esta estación está intentando cobrarle este monto a esta tarjeta en esta transacción concreta”.
 El `transaction_id` permite correlacionar luego la respuesta `MsgPaymentResponse` con el surtidor correcto.
+
 3. Estación -> Subservidor (venta offline acumulada que se está subiendo al volver online)
 ```rust
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -343,6 +350,7 @@ Se usa al salir del modo aislado. Se envía cada venta atrasada del `offline_buf
   - TCP se elige sobre UDP porque no podemos darnos el lujo de perder una autorización de venta ni perder una venta del `offline_buffer`.
   - El framing es del estilo “largo + payload serializado”, para poder parsear mensajes individuales.
 La Estación también recibe eventos de conectividad desde la Oreja, que es quien mantiene el socket. Ese es el patrón Oreja/Cerebro aplicado localmente.
+
 ### Casos de interés (felices y fallas)
 ### Caso 1: ONLINE con múltiples surtidores al mismo tiempo (concurrencia + correlación)
 1. Dos surtidores distintos envían `MsgAskForSale` casi en simultáneo.
@@ -350,7 +358,7 @@ La Estación también recibe eventos de conectividad desde la Oreja, que es quie
 3. Envía dos `MsgPaymentRequest` por TCP al subservidor.
 4. El subservidor puede responder primero al `tid=2` y después al `tid=1` (no necesariamente en orden).
 5. Cuando llega `MsgPaymentResponse { transaction_id: 2, approved: true }`, la Estación mira `pending_requests[2]` y le manda `MsgFinalDecision(approved: true)` al surtidor correcto.
-6. Luego hace lo mismo con tid=1.
+6. Luego hace lo mismo con `tid=1`.
 Esto demuestra que la Estación soporta concurrencia real y puede distinguir respuestas cruzadas. 
 
 ### Caso 2: OFFLINE (tarjeta desconocida)
@@ -388,7 +396,18 @@ Así evitamos que una tarjeta queme gasto infinito aprovechando la desconexión.
 Esto garantiza consistencia eventual sin perder ventas aunque la conexión vuelva y se vuelva a caer durante la sincronización.
 
 
+## Subservidor (Coordinador Regional)
+### Finalidad general
+El **Subservidor** o **Coordinador Regional** representa un nodo intermedio entre un grupo de estaciones cercanas y el servidor central.
+Su principal función es **agrupar** y **consolidar** la información de ventas de las estaciones que coordina, validando límites y reportando datos al servidor central de forma periódica o por umbral.
 
+También **reduce el tráfico de red**, actuando como un filtro local: sólo reenvía información consolidada o ventas de alto riesgo, en lugar de cada transacción individual.
+Además, cada subservidor implementa un mecanismo de **elección de líder (algoritmo Bully)**, de modo que si el líder actual de una región cae, otro nodo candidato (tendrá dos réplicas) pueda asumir automáticamente la coordinación, manteniendo disponibilidad y continuidad del servicio.
+
+La arquitectura del subservidor también sigue el patrón **Oreja/Cerebro**:
+- La Oreja escucha las conexiones entrantes de las estaciones por TCP.
+- El Cerebro (RegionalCoordinator) maneja la lógica de validación, cacheo y comunicación con el servidor central.
+Ambos se ejecutan en paralelo, permitiendo manejar múltiples estaciones concurrentemente sin bloqueos
 
 
 ---
@@ -422,6 +441,7 @@ Esto garantiza consistencia eventual sin perder ventas aunque la conexión vuelv
 
 
 ---
+
 
 
 
