@@ -41,23 +41,27 @@ El sistema está compuesto por cinco niveles jerárquicos principales, cada uno 
   Vive dentro del mismo proceso que su estación.
   Su única función es recibir los datos de la venta y consultar a la estación si el pago debe aprobarse o rechazarse.
   Se comunica exclusivamente mediante mensajes Actix con su estación de servicio.
+
 2. **Estación de Servicio (Station)**: Es el nodo de borde y la interfaz entre los surtidores y el subservidor regional.
   - En **modo online**, reenvía las solicitudes de pago hacia su subservidor y devuelve las respuestas a los surtidores.
   - En **modo offline**, valida las transacciones localmente usando una **caché de límites de tarjetas** y guarda las ventas en un **buffer offline** hasta recuperar la conexión.
   - Al reconectarse, sincroniza las ventas pendientes para mantener la consistencia eventual.
   - Su diseño permite que cada estación pueda operar de forma autónoma durante cortes de conectividad.
+
 3. **Subservidor (Coordinador Regional, SubServer)**: Actúa como intermediario entre un conjunto de estaciones cercanas (es el líder de su grupo de estaciones) y el servidor central.
   - Recibe solicitudes de pago y valida los montos según umbrales (**soft y hard limit**).
   - Mantiene una caché regional de los límites y saldos de cada tarjeta y empresa.
   - Consolida los reportes de sus estaciones y los envía periódicamente al servidor central mediante un **modelo híbrido de “bulk por umbral” y “bulk por tiempo”**, minimizando el tráfico de red.
   - Participa en el **algoritmo Bully** para elección de líder ante fallas del coordinador actual.
   Su arquitectura de red dual (servidor para estaciones, cliente del servidor central) permite balancear disponibilidad y eficiencia.
+
 4. **Servidor Central (Central Server)**: Es la fuente de verdad del sistema y el coordinador global.
   - Mantiene el estado completo de límites, gastos y bloqueos.
   - Consolida la información recibida de los subservidores.
   - Gestiona la **exclusión mutua centralizada**, garantizando que solo un administrador a la vez pueda modificar los límites de una misma empresa o tarjeta.
   - Atiende consultas y solicitudes de los administradores, enviando actualizaciones hacia los subservidores cuando se modifican límites o saldos.
   - Utiliza un único puerto de entrada con un **listener unificado**, que identifica dinámicamente si la conexión proviene de un subservidor o un administrador.
+
 5. **Administrador (Administrator)**: Representa al usuario humano del sistema.
   - Se comunica exclusivamente con el servidor central mediante TCP persistente.
   - Puede consultar el estado de las cuentas y modificar límites, previa obtención de un **lock** sobre el recurso correspondiente (empresa o tarjeta).
@@ -66,9 +70,9 @@ El sistema está compuesto por cinco niveles jerárquicos principales, cada uno 
 ## Flujo general de comunicación
 ```
 Cliente (tarjeta) 
-    **↓**
+    U+2193
 Surtidor
-    **↓**
+    &darr;
 Estación
     \u2193
 Subservidor Regional
@@ -114,4 +118,5 @@ Administrador
 
 
 ---
+
 
