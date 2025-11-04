@@ -700,7 +700,7 @@ Notas de diseño:
 - `active_*` guardan las direcciones Actix de cada handler, para enviarles respuestas/eventos.
 
 ### Mensajes que recibe
-**SUbservidor -> Central**
+**Subservidor -> Central**
 ```rust
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgReportBulk {
@@ -710,7 +710,6 @@ pub struct MsgReportBulk {
 Reacción: por cada `(card_id, delta)`:
 1. `all_cards[card_id].current_spent += delta`;
 2. `all_companies[company_id].current_global_spent += delta`;
-3. Opcional: si un límite queda cerca de `soft/hard`, puede generar **push de actualización** (`MsgGlobalCacheUpdate`) a subservidores.
 
 ```rust
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -788,10 +787,246 @@ pub struct HandshakeMsg {
 **Reacción**: el **Task de identificación** crea el handler correspondiente y registra la sesión en `active_admins` o `active_subservers`.
 
 
+### Mensajes que envía
+**Central -> Subservidor**
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgBalanceCheckResponse {
+    pub card_id: usize,
+    pub transaction_id: u64,
+    pub station_id: u32,
+    pub approved: bool,
+    pub reason: Option<String>,
+    pub updated_cache_data: Option<FullCardData>,
+}
+```
+Resuelve **zona de riesgo**. Puede adjuntar `updated_cache_data` para refrescar la caché regional.
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgGlobalCacheUpdate {
+    pub card_id: usize,
+    pub data: FullCardData,
+}
+```
+Notifica cambios de límites/saldo **oficial** para que los subservidores mantengan su caché al día.
+
+**Central -> Admin**
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgAdminDataResponse {
+    pub company_data: CentralCompanyData,
+    pub cards_data: HashMap<usize, CentralCardData>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgAdminLockGranted {
+    pub resource: LockedResource,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgAdminLockDenied {
+    pub resource: LockedResource,
+    pub reason: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MsgAdminUpdateResponse {
+    pub resource: LockedResource,
+    pub success: bool,
+    pub reason: Option<String>,
+}
+```
+Respuestas para **consulta, locks** y **actualizaciones** de límites.
 
 
+### Protocolos de transporte y de aplicación
+- **Interno (Oreja <-> Cerebro): Actix** (mensajes internos). La oreja nunca toca la lógica; el Cerebro nunca toca sockets.
+- **Central <-> Subservidor: TCP** persistente (bidireccional) con serialización `serde` y framing **binario** (`len + payload`).
+- **Central <-> Admin: TCP** (mismo puerto que Subservidor, discriminado por Handshake).
 
 
+### Casos de interés
+### Caso 1 — Bulk aplicado con éxito (feliz)
+1. Llega `MsgReportBulk({ card_42: 1400, card_7: 300 })`.
+2. Actualiza `all_cards[*].current_spent` y `all_companies[*].current_global_spent`.
+3. Si alguna tarjeta queda cerca de `soft/hard`, opcionalmente envía `MsgGlobalCacheUpdate` a subservidores de esa región.
+
+### Caso 2 — Zona de riesgo aprobada (feliz)
+1. Llega `MsgBalanceCheckQuery(card=123, amount=9_000, tid=2, station=55)`.
+2. Calcula con estado **oficial**: no supera `hard_limit`.
+3. Envía `MsgBalanceCheckResponse(approved=true, updated_cache_data=Some(...))`.
+4. El subservidor responde a la estación; la venta queda luego consolidada por bulk.
+
+### Caso 3 — Exclusión mutua correcta (feliz)
+1. Admin A pide `MsgAdminRequestLock{ resource=Company(77) }`: concedido.
+2. Admin B pide lock sobre **el mismo** recurso: se encola.
+3. Admin A hace `MsgAdminUpdateLimit` **->** `success=true`.
+4. Admin A hace `MsgAdminReleaseLock` **->** se asigna automáticamente a B y se envía `MsgAdminLockGranted` a B.
+
+### Caso 4 — Intento de modificación sin lock (error controlado)
+1. Admin C envía `MsgAdminUpdateLimit` sobre `Card(123)` sin tener lock.
+2. Respuesta: `MsgAdminUpdateResponse { success: false, reason: Some("Lock no otorgado") }`.
+
+### Caso 5 — Reconexión/rotación de líder regional (robustez)
+1. Llega `MsgCoordinator { leader_id=99, region_nodes=[...] }`.
+2. El Central actualiza su mapa de rutas: futuros `MsgGlobalCacheUpdate` a esa región se envían al nuevo líder.
+3. Si llegaran bulks desde el líder viejo en “cola de red”, el Central puede aceptarlos (idempotencia basada en tiempos/ids) o marcarlos para revisión según política.
+
+### Caso 6 — Caída de Admin o Subservidor (resiliencia)
+- Si un **Admin** se desconecta con locks activos: liberar lock y **desencolar** al siguiente (para no deadlockear la administración).
+- Si un **Subservidor** se desconecta: se sigue consolidando con los restantes; cuando vuelva, puede recibir `MsgGlobalCacheUpdate` para alinearse y retomar bulks.
+
+
+## Administrador
+### Finalidad general
+El **Administrador** representa al usuario humano que interactúa con el sistema para **consultar información de empresas, visualizar límites y gastos, y modificar límites de consumo** de una empresa o tarjeta en particular.
+Es la **única entidad cliente de usuario final** del sistema, y su comunicación es exclusivamente con el **Servidor Central**, que actúa como fuente de verdad y coordinador de exclusión mutua.
+El Administrador no interactúa directamente con estaciones ni subservidores: todas sus operaciones -> consultas, bloqueos, actualizaciones se canalizan a través del Servidor Central, que valida y distribuye los cambios a los nodos correspondientes.
+
+El Administrador aplica el patrón **“Oreja/Cerebro”** (también llamado **“Cerebro/Conector”** desde el punto de vista del cliente):
+- **Cerebro (Actor Administrador)**: el actor principal de Actix, que mantiene el estado local (qué compañía está viendo, si posee un lock activo, etc.). Este actor también procesa los comandos del usuario (por ejemplo: “ver empresa 77”, “set-limit tarjeta 123 **->** 50000”).
+- **Conector (Actor ConnectionHandler)**: actor secundario que mantiene el **TcpStream persistente** con el Servidor Central. Su tarea es únicamente de red:
+  - Enviar mensajes Actix del Cerebro hacia el servidor (ej. `MsgSendUpdateLimit`).
+  - Escuchar el stream TCP, deserializar mensajes del servidor (ej. `MsgAdminLockGranted`), y reenviarlos como mensajes Actix al Cerebro.
+
+### Estado interno
+```rust
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdminLockState {
+    Idle,
+    WaitingForLock(LockedResource), // esperando respuesta
+    HasLock(LockedResource),        // lock obtenido
+}
+
+struct Administrador {
+    id: u32,
+    company_id: usize,                          // empresa actual en visualización
+    server_connection: Addr<ConnectionHandler>, // enlace TCP persistente
+    lock_state: AdminLockState,                 // estado de bloqueo actual
+    display_data: Option<MsgAdminDataResponse>, // datos mostrados en UI
+}
+
+struct ConnectionHandler {
+    cerebro_addr: Addr<Administrador>, // referencia al actor principal
+}
+```
+**Descripción de los campos principales:**
+- `id`: identificador único del administrador.
+- `company_id`: identifica la empresa que está gestionando.
+- `server_connection`: dirección Actix del actor que maneja la conexión TCP (el conector).
+- `lock_state`: representa si el admin no tiene lock (`Idle`), está esperando (WaitingForLock) o lo posee (HasLock).
+- `display_data`: guarda los datos de la última consulta (`MsgAdminDataResponse`) para mostrar información en tiempo real.
+- `ConnectionHandler`: actúa como “oreja” de red, enlazado al `Administrador`.
+
+
+### Mensajes que recibe
+**Mensajes del Conector -> Cerebro (red -> lógica/UI):**
+
+Estos mensajes se originan cuando el `ConnectionHandler` recibe datos del Servidor Central por TCP, los deserializa y los transforma en mensajes Actix internos.
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgReceivedLockGranted {
+    pub resource: LockedResource,
+}
+```
+- **Reacción**: cambia el estado a `HasLock(resource)` y notifica visualmente al usuario que puede modificar límites.
+
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgReceivedLockDenied {
+    pub resource: LockedResource,
+    pub reason: String,
+}
+```
+- **Reacción**: vuelve a `Idle` y muestra el motivo del rechazo (por ejemplo: “recurso ocupado por otro administrador”).
+
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgReceivedUpdateResponse {
+    pub resource: LockedResource,
+    pub success: bool,
+    pub reason: Option<String>,
+}
+```
+- **Reacción**: si `success` es `true`, confirma la actualización y vuelve a `Idle` (liberando el lock). Si falla, muestra el motivo.
+
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgReceivedDataResponse {
+    pub company_data: CentralCompanyData,
+    pub cards_data: HashMap<usize, CentralCardData>,
+}
+```
+- **Reacción**: guarda los datos recibidos en `display_data` y actualiza la interfaz o la consola con la información de la empresa y tarjetas.
+
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgServerDisconnected;
+```
+- **Reacción**: indica que se perdió la conexión TCP. El actor pasa a un estado de “desconectado” y podría intentar reconectar o finalizar la sesión.
+
+
+### Mensajes que envía
+**Mensajes del Cerebro -> Conector (UI -> red)**:
+
+Estos mensajes se envían cuando el usuario ejecuta un comando en la interfaz o consola del administrador.
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSendRequestData;
+```
+- **Acción**: solicita al Servidor Central los datos de la empresa actual (`MsgAdminRequestData`).
+
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSendRequestLock {
+    pub resource: LockedResource,
+}
+```
+- **Acción**: pide al servidor un lock sobre un recurso (empresa o tarjeta).
+- **Estado**: pasa a `WaitingForLock(resource)` hasta recibir `MsgReceivedLockGranted` o `MsgReceivedLockDenied`.
+
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSendUpdateLimit {
+    pub resource: LockedResource,
+    pub new_limit: u64,
+}
+```
+- **Acción**: envía la actualización de límite de gasto.
+- **Condición**: solo puede hacerlo si `lock_state == HasLock(resource)`.
+
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSendReleaseLock {
+    pub resource: LockedResource,
+}
+```
+- **Acción**: libera un lock activo y vuelve a `Idle`.
+
+
+### Protocolos de transporte y de aplicación
+- **Administrador <-> Servidor Central**: conexión **TCP persistente** (cliente–servidor) en el puerto unificado (ej. 8000).
+  - Serialización binaria mediante `serde`.
+  - Comunicación full-duplex: el conector escribe y lee del mismo socket.
+- **Interno (Cerebro <-> Conector)**: mensajes **Actix** (no red, sino paso de mensajes dentro del mismo proceso).
+
+### Casos de interés
+### Caso 1 — Feliz (consulta y visualización)
+1. El usuario ejecuta `ver empresa 77`.
+2. El Cerebro envía `MsgSendRequestData` al Conector.
+3. El Conector envía `MsgAdminRequestData` por TCP.
+4. El Servidor Central responde con `MsgAdminDataResponse`.
+5. El Conector lo transforma en `MsgReceivedDataResponse` y se lo pasa al Cerebro.
+6. El Administrador actualiza `display_data` y muestra los límites actuales.
 
 
 
@@ -826,6 +1061,7 @@ pub struct HandshakeMsg {
 
 
 ---
+
 
 
 
