@@ -32,8 +32,8 @@ La arquitectura adopta de forma general el patrón **Oreja/Cerebro** (o Conector
 - **El Cerebro** es el actor principal que contiene el estado y la lógica de negocio (Station, SubServer, CentralServer, Administrator), recibiendo los mensajes de la **Oreja** y procesándolos dentro del modelo Actix.
 Este patrón se repite en todas las entidades que interactúan por red, separando la lógica de red de la de aplicación y evitando bloqueos o condiciones de carrera.
 - **La Oreja** es el componente encargado de escuchar conexiones de red mediante sockets TCP o UDP, es un task asíncrono (ej. tokio::spawn). Su única función es ser un "pasamanos":
-  1. **Escuchar (Red -> Cerebro)**: Lee datos del TcpStream, los deserializa (JSON) y los envía al Cerebro (su Addr<Actor>) como un mensaje Actix.
-  2. **Hablar (Cerebro -> Red)**: Recibe mensajes Actix del Cerebro, los serializa (JSON) y los escribe en el TcpStream.
+  1. **Escuchar (Red -> Cerebro)**: Lee datos del TcpStream, los deserializa y los envía al Cerebro (su Addr<Actor>) como un mensaje Actix.
+  2. **Hablar (Cerebro -> Red)**: Recibe mensajes Actix del Cerebro, los serializa y los escribe en el TcpStream.
  
 ## Estructura jerárquica del sistema
 El sistema está compuesto por cinco niveles jerárquicos principales, cada uno representado por una entidad o conjunto de actores:
@@ -99,8 +99,8 @@ Cada nivel de la arquitectura utiliza un protocolo de transporte y aplicación a
 | Administrador ↔ Servidor Central | TCP               | Mensajes `serde` binarios                 |
 
 - **Transporte**: **TCP**. Se elige sobre UDP por su fiabilidad. Es inaceptable perder un reporte de venta o una respuesta de pago.
-- **Payload (Framing)**: NDJSON (Newline Delimited JSON). Cada mensaje JSON se envía como una sola línea, terminado en un carácter **\n**.
-- La **serialización** de los mensajes se realiza mediante **Serde**, utilizando un formato binario eficiente para minimizar el tráfico.
+- **Payload (Framing)**: Dado que TCP es un stream de bytes sin un concepto de "mensaje", no se puede enviar serde en crudo. Se utiliza un protocolo de encapsulado con prefijo de longitud (comúnmente len + payload). Cada mensaje binario enviado por el socket es precedido por un encabezado de tamaño fijo (ej. 4 u 8 bytes) que indica la longitud en bytes del mensaje que le sigue. Esto permite al receptor saber exactamente cuántos bytes leer del stream para deserializar un mensaje completo y único.
+- La **serialización** de todos los mensajes de red se realiza mediante **Serde**, utilizando un formato binario eficiente (ej. bincode). Esto es una decisión de diseño clave para cumplir con el requisito de minimizar el tráfico en la red, siendo significativamente más compacto que formatos de texto como JSON.
 
 ## Herramientas de Concurrencia Distribuida
 El diseño utiliza dos herramientas de concurrencia distribuida vistas en la cátedra para cumplir con los requisitos del TP:
@@ -274,7 +274,6 @@ Al recibir este mensaje:
 pub struct MsgPaymentResponse {
     transaction_id: u64,
     card_id: usize,
-    pump_addr: Addr<Pump>,
     approved: bool,
     reason: Option<String>,
     cache_data: Option<StationCardCache>,
@@ -415,9 +414,29 @@ En su funcionamiento cotidiano, cumple múltiples tareas:
   - **Bulk por timeout**: cada cierto intervalo (por ejemplo, 1 minuto), se envía otro `MsgReportBulk` con los gastos restantes no reportados, garantizando la **consistencia eventual** del sistema.
 - **Sincroniza ventas offline**, procesando `MsgReportOfflineSale` de las estaciones, verificando mediante `timestamp` e `id` que no existan duplicados (idempotencia).
 
-La arquitectura del subservidor también sigue el patrón **Oreja/Cerebro**:
-- **Rol de servidor**: escucha conexiones entrantes de estaciones mediante un `TcpListener` (por ejemplo, en el puerto 7000). Por cada conexión aceptada, crea un actor `StationConnection` que administra esa estación, transformando los mensajes de red en mensajes Actix para el “Cerebro” (`RegionalCoordinator`). Este modelo implementa el patrón “Handler por Conexión”.
-- **Rol de cliente**: mantiene una conexión **TCP persistente saliente** hacia el puerto unificado del Servidor Central (por ejemplo, 8000). Apenas se conecta, envía un `HandshakeMsg` identificándose como `ClientType::Subserver`. La gestión de esta conexión se realiza por medio de un actor independiente (`CentralConnection`), que maneja el tráfico sin bloquear el `RegionalCoordinator`.
+La arquitectura del subservidor implementa el patrón Oreja/Cerebro en un modelo de puerto unificado, además de su rol como cliente:
+
+Rol de Servidor Unificado (Oreja de Clasificación): Escucha en un único puerto TCP (ej. 7000). Este puerto acepta conexiones entrantes tanto de Estaciones como de otros Subservidores (pares para HA).
+
+Task de Clasificación por Handshake: Por cada TcpStream aceptado, la "Oreja" lee un SubservidorHandshakeMsg inicial para identificar al cliente (Estacion o PeerSubservidor).
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum SubserverClientType {
+    Station,
+    PeerSubserver,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MsgHandshakeSubserver {
+    pub client_type: SubserverClientType,
+    pub id: u32,
+}
+```
+
+
+Handlers por Conexión: Basado en el handshake, spawnea el actor Handler apropiado (un StationConnection para una estación, o un PeerConnection para un par) que gestionará el resto de la comunicación.
+
+Rol de Cliente (para Servidor Central): Mantiene una conexión TCP persistente saliente hacia el puerto unificado del Servidor Central (ej. 8000). Apenas se conecta, envía un HandshakeMsg (el del Servidor Central) identificándose como ClientType::Subserver. La gestión de esta conexión se realiza por medio de un actor independiente (CentralConnection), que maneja el tráfico sin bloquear el RegionalCoordinator.
 
 ### Estado interno
 ```rust
@@ -442,6 +461,7 @@ struct Subservidor {
     pending_risk_checks: HashMap<(u32, u64), MsgPaymentRequest>, // (station_id, tid)
     leader_id: u32,
     active_stations: HashMap<u32, Addr<StationConnection>>, // orejas activas
+    active_peers: HashMap<u32, Addr<PeerConnection>>,// orejas activas a otros subservidores
 }
 ```
 La estructura mantiene:
@@ -584,7 +604,7 @@ Informa la nueva elección de líder.
 - **Interno (Orejas <-> Cerebro)**: `actix` (mensajes internos entre `StationConnection` y `RegionalCoordinator`).
 - **Estación <-> Subservidor**: TCP (mensajes serializados con `serde`), manejados por la Oreja de estación.
 - **Subservidor <-> Servidor Central**: TCP persistente, canal único para reportes y consultas.
-- **Subservidor <-> Subservidor**: TCP (mensajes de Bully) y UDP (para heartbeats).
+- **Subservidor <-> Subservidor**: TCP (mensajes de Bully y heartbeats).
   
 En todos los casos se usa un framing binario (`len + payload`) y serialización `serde`.
 
@@ -618,7 +638,14 @@ En todos los casos se usa un framing binario (`len + payload`) y serialización 
 
 ### Caso 5 – Alta Disponibilidad (Caída de Líder, Algoritmo Bully)
 1. Subservidor (ID=99) deja de recibir pings del líder (ID=100).
-2. Su Oreja de HA envía `ActMsgLeaderFailed` al Cerebro.
+2. El actor `PeerConnection` que gestiona la conexión hacia el líder detecta el fallo del `TcpStream` (ej. el `MsgPing` falla) y envía un mensaje `ActMsgLeaderFailed` al Cerebro.
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgLeaderFailed {
+    pub leader_id: u32,
+}
+```
 3. El Cerebro inicia elección: envía `MsgElection` a los subservidores con ID > 99.
 4. No hay respuestas **->** se autoproclama líder (`is_leader = true`, `leader_id = 99`).
 5. Envía `MsgCoordinator(leader_id = 99)` a los demás y al servidor central.
@@ -778,9 +805,15 @@ pub struct MsgAdminReleaseLock {
 
 **Handshake (común a Admin/Subserver)**
 ```rust
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum CentralClientType {
+    Admin,
+    Subserver,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct HandshakeMsg {
-    pub client_type: ClientType, // Admin | Subserver
+pub struct CentralServerHandshakeMsg {
+    pub client_type: CentralClientType,
     pub id: u32,
 }
 ```
@@ -1029,38 +1062,14 @@ pub struct MsgSendReleaseLock {
 6. El Administrador actualiza `display_data` y muestra los límites actuales.
 
 
-
----
-
-# Comunicación y protocolos
-
-
----
-
-# Herramientas de concurrencia distribuida
-
-
----
-
-# Casos de interés globales (escenarios)
-
-
 ---
 
 # Diagramas de procesos y threads
-
-
----
-
-# Implementación mínima (PoC)
-
+*Suponiendo puertos arbitrarios*
+![Texto alternativo](diagrama1.png)
 
 ---
 
-# Riesgos y trabajos futuros
-
-
----
 
 
 
