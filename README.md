@@ -31,45 +31,48 @@ La implementación se realiza íntegramente en **Rust**, utilizando el **modelo 
 La arquitectura adopta de forma general el patrón **Oreja/Cerebro** (o Conector/Cerebro para el cliente):
 - **El Cerebro** es el actor principal que contiene el estado y la lógica de negocio (Station, SubServer, CentralServer, Administrator), recibiendo los mensajes de la **Oreja** y procesándolos dentro del modelo Actix.
 Este patrón se repite en todas las entidades que interactúan por red, separando la lógica de red de la de aplicación y evitando bloqueos o condiciones de carrera.
-- **La Oreja** es el componente encargado de escuchar conexiones de red mediante sockets TCP o UDP, es un task asíncrono (ej. tokio::spawn). Su única función es ser un "pasamanos":
+- **La Oreja** es el componente encargado de escuchar conexiones de red mediante sockets TCP, es un task asíncrono (ej. tokio::spawn). Su única función es ser un "pasamanos":
   1. **Escuchar (Red -> Cerebro)**: Lee datos del TcpStream, los deserializa y los envía al Cerebro (su Addr<Actor>) como un mensaje Actix.
   2. **Hablar (Cerebro -> Red)**: Recibe mensajes Actix del Cerebro, los serializa y los escribe en el TcpStream.
  
 ## Estructura jerárquica del sistema
-El sistema está compuesto por cinco niveles jerárquicos principales, cada uno representado por una entidad o conjunto de actores:
-1. **Surtidor (Pump)**: Es el punto de entrada de una transacción.
+El sistema está compuesto por seis niveles jerárquicos principales, cada uno representado por una entidad o conjunto de actores:
+1. **Vehículo (Vehicle)**: Es la entidad encargada de simular las ventas.
+    Representa al cliente final que utiliza la tarjeta para cargar combustible en un surtidor.
+    No forma parte del sistema distribuido per se, pero es esencial para probar y validar el flujo completo de transacciones.
+2. **Surtidor (Pump)**: Es el punto de entrada de una transacción.
   Vive dentro del mismo proceso que su estación.
   Su única función es recibir los datos de la venta y consultar a la estación si el pago debe aprobarse o rechazarse.
   Se comunica exclusivamente mediante mensajes Actix con su estación de servicio.
 
-2. **Estación de Servicio (Station)**: Es el nodo de borde y la interfaz entre los surtidores y el subservidor regional.
+3. **Estación de Servicio (Station)**: Es el nodo de borde y la interfaz entre los surtidores y el subservidor regional.
     - En **modo online**, reenvía las solicitudes de pago hacia su subservidor y devuelve las respuestas a los surtidores.
     - En **modo offline**, valida las transacciones localmente usando una **caché de límites de tarjetas** y guarda las ventas en un **buffer offline** hasta recuperar la conexión.
     - Al reconectarse, sincroniza las ventas pendientes para mantener la consistencia eventual.
     - Su diseño permite que cada estación pueda operar de forma autónoma durante cortes de conectividad.
 
-3. **Subservidor (Coordinador Regional, SubServer)**: Actúa como intermediario entre un conjunto de estaciones cercanas (es el líder de su grupo de estaciones) y el servidor central.
+4. **Subservidor (Coordinador Regional, SubServer)**: Actúa como intermediario entre un conjunto de estaciones cercanas (es el líder de su grupo de estaciones) y el servidor central.
     - Recibe solicitudes de pago y valida los montos según umbrales (**soft y hard limit**).
     - Mantiene una caché regional de los límites y saldos de cada tarjeta y empresa.
     - Consolida los reportes de sus estaciones y los envía periódicamente al servidor central mediante un **modelo híbrido de “bulk por umbral” y “bulk por tiempo”**, minimizando el tráfico de red.
     - Participa en el **algoritmo Bully** para elección de líder ante fallas del coordinador actual.
     Su arquitectura de red dual (servidor para estaciones, cliente del servidor central) permite balancear disponibilidad y eficiencia.
 
-4. **Servidor Central (Central Server)**: Es la fuente de verdad del sistema y el coordinador global.
+5. **Servidor Central (Central Server)**: Es la fuente de verdad del sistema y el coordinador global.
     - Mantiene el estado completo de límites, gastos y bloqueos.
     - Consolida la información recibida de los subservidores.
     - Gestiona la **exclusión mutua centralizada**, garantizando que solo un administrador a la vez pueda modificar los límites de una misma empresa o tarjeta.
     - Atiende consultas y solicitudes de los administradores, enviando actualizaciones hacia los subservidores cuando se modifican límites o saldos.
     - Utiliza un único puerto de entrada con un **listener unificado**, que identifica dinámicamente si la conexión proviene de un subservidor o un administrador.
 
-5. **Administrador (Administrator)**: Representa al usuario humano del sistema.
+6. **Administrador (Administrator)**: Representa al usuario humano del sistema.
     - Se comunica exclusivamente con el servidor central mediante TCP persistente.
     - Puede consultar el estado de las cuentas y modificar límites, previa obtención de un **lock** sobre el recurso correspondiente (empresa o tarjeta).
     - Utiliza el mismo patrón de Oreja/Cerebro (en este caso **Cerebro/Conector**) para separar la lógica de interfaz de usuario y la comunicación de red.
 
 ## Flujo general de comunicación
 ```
-                                                 Cliente (tarjeta) 
+                                                 Vehículo (cliente) 
                                                      ↓
                                                  Surtidor
                                                      ↓
@@ -119,19 +122,98 @@ En conjunto, el diseño logra un equilibrio entre eficiencia, disponibilidad y r
 ---
 
 # Entidades del sistema
+## Vehículo (Vehicle)
 
+### Finalidad general
+El Vehículo es una entidad simulada que representa al cliente final que utiliza la tarjeta de combustible para cargar en un surtidor. Su función principal es iniciar transacciones de venta, proporcionando los datos necesarios (ID de tarjeta, litros a cargar, tipo de combustible) al Surtidor correspondiente. Aunque no forma parte del sistema distribuido, es esencial para probar y validar el flujo completo de transacciones desde el cliente hasta el servidor central.
+Cada vehículo tiene su propia `card_id` y opera en un ciclo de vida infinito.
+Este actor vivirá dentro del mismo proceso que la **Estacion** y los **Surtidores** (es decir, en `bin/station.rs`),
+pero es lógicamente independiente.
+### Estado interno
+
+```rust
+struct Vehicle {
+    id: u32,
+    card_id: usize,
+    pump_addrs: Vec<Addr<Pump>>,//los surtidores disponibles
+}
+```
+Detalles importantes del estado:
+- `card_id`: Cada vehículo tiene una tarjeta. Para simular múltiples tarjetas, simplemente spawneas múltiples actores **Vehicle**, cada uno con un `card_id` diferente.
+
+- `pump_addrs`: El **main** de la **estación** le da esta lista al crearlo, para que sepa a quién contactar.
+
+
+### Mensajes que recibe
+Origen: **Surtidor -> Vehículo**.
+```rust
+pub struct MsgCompletedCharged;
+```
+Este es el mensaje que el **Surtidor** envía de vuelta al **Vehículo** para decirle "ya terminé" (sea cual sea el resultado), para que el **Vehículo** pueda volver a su loop de "conducir".
+### Mensajes que envía
+Destino: **Vehículo -> Surtidor**.
+```rust
+pub struct MsgClientArrived {
+    card_id: usize,
+    liters: f64,
+    fuel: Fuel,
+    pub vehiculo_addr: Addr<Vehiculo>,
+}
+```
+Este es el mensaje que inicia todo el flujo de pago.
+
+### Protocolos de transporte y de aplicación
+- **Transporte**: la comunicación Vehículo <-> Surtidor es toda interna al proceso, usando el runtime de Actix; no se abre ningún socket ni se usa TCP/UDP.
+
+### Casos de interés
+- Caso 1: Ciclo de vida del Vehículo (el loop de simulación):
+1. El Vehículo "conduce" (simulado con un `sleep` aleatorio).
+2. Cuando llega a una estación, elige un Surtidor al azar de `pump_addrs`.
+3. Envía `MsgClientArrived` al Surtidor con su `card_id`, litros a cargar y tipo de combustible.
+4. Espera a recibir `MsgCompletedCharged` del Surtidor.
+5. Cuando lo recibe, vuelve al paso 1.
 ## Surtidor (Pump)
 ### Finalidad general
-El Surtidor es el punto de entrada de una transacción de combustible. Representa físicamente la manguera/terminal donde un conductor pasa la tarjeta y pide cargar combustible. Su responsabilidad es tomar los datos de la venta (tarjeta, tipo de combustible, litros) y consultar a la Estación si la operación puede aprobarse o debe ser rechazada. No toma decisiones de límite ni de saldo: delega esa lógica en la Estación. Vive en el mismo proceso que la Estación y se comunica con ella mediante mensajes Actix.
+El Surtidor es un actor pasivo que gestiona una única transacción a la vez, pero mantiene una cola (Queue) para vehículos en espera.
+Espera a que un Vehículo inicie una transacción (`MsgClientArrived`).
+
+Si el surtidor está libre (Idle), atiende al Vehículo inmediatamente, pasa a estado Busy y consulta a la Estacion (MsgAskForSale).
+
+Si el surtidor está ocupado (Busy), encola el mensaje MsgClientArrived del nuevo Vehículo en su `waiting_queue`.
+Cuando la Estacion responde (MsgFinalDecision), el Surtidor notifica al Vehículo que estaba atendiendo (`MsgCompletedCharged`). Inmediatamente después, revisa su cola.
+Si la cola tiene un Vehículo esperando, lo saca (pop_front) y lo atiende, manteniéndose en estado `Busy`.
+
+Si la cola está vacía, pasa a estado Idle, quedando libre.
 ### Estado interno
 ```rust
 struct Surtidor {
     id: u32, 
-    station_actor: Addr<Estacion>,// Dirección actix para comunicarse con la Estación
+    station_actor: Addr<Estacion>,
+    state: SurtidorState,
+    waiting_queue: VecDeque<MsgClientArrived>,
+}
+enum SurtidorState {
+    Idle,
+    Busy { current_vehicle: Addr<Vehicle> },
+}
+
+```
+Este estado permite que el Surtidor maneje múltiples vehículos en espera, procesando uno a la vez y manteniendo el orden de llegada.
+
+
+### Mensajes que recibe
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgClientArrived {
+    card_id: usize,
+    liters: f64,
+    fuel: Fuel,
+    pub vehiculo_addr: Addr<Vehiculo>,
 }
 ```
-Este estado mínimo es suficiente: el surtidor sabe quién es (`id`) y sabe a qué Estación reporta (`station_actor`).
-### Mensajes que recibe
+Origen: **Vehículo -> Surtidor**.
+
 ```rust
 #[derive(Message)]
 #[rtype(result = "()")]
@@ -165,33 +247,56 @@ pub struct Fuel {
 ```
 Destino: **Surtidor -> Estación**.
 
-Cuándo se manda: cuando un cliente presenta la tarjeta e intenta iniciar una carga.
+uándo se manda: cuando un cliente presenta la tarjeta e intenta iniciar una carga.
 
 Propósito: pedir autorización de pago para `card_id` por `liters` litros del combustible `fuel`.
 
 Fijate el detalle importante: el mensaje incluye `pump_addr`. Eso permite que la Estación responda a ese Surtidor en particular de manera asíncrona, incluso si hay varios surtidores pidiendo a la vez. Esto demuestra que estamos pensando concurrencia.
+```rust
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgCompletedCharged;
+```
+Destino:**Surtidor -> Vehículo**.
 ### Protocolos de transporte y de aplicación
 - **Transporte**: la comunicación Surtidor <-> Estación es toda interna al proceso, usando el runtime de Actix; no se abre ningún socket ni se usa TCP/UDP.
 - **Protocolo de aplicación**: mensajes (`MsgAskForSale`, `MsgFinalDecision`) son structs de Rust que implementan `actix::Message`.
 Esto cumple con el modelo de actores de la materia: un actor procesa un mensaje a la vez, evitando condiciones de carrera dentro de su propio estado.
 ### Casos de interés
-- Caso feliz:
-  1. Cliente pasa la tarjeta.
-  2. Surtidor envía `MsgAskForSale` a la Estación.
-  3. La Estación consulta/decide.
-  4. El Surtidor recibe `MsgFinalDecision { approved: true }`.
-  5. Muestra “Venta aprobada” y libera el combustible.
+- Caso Feliz:
+1. **Vehículo A** envía `MsgClientArrived` al **Surtidor 1**.
+2. El `Handler<MsgClientArrived>` del **Surtidor 1** se activa y ve que el estado es `Idle`.
+3. Cambia a estado `Busy { current_vehicle: Addr_A }`.
+4. Envía `MsgAskForSale` (con datos de A) a la **Estación**.
+5. La **Estación** procesa (por ejemplo, online) y responde `MsgFinalDecision { approved: true }`.
+6. El `Handler<MsgFinalDecision>` del **Surtidor 1** se activa.
+7. Printea **"Venta APROBADA"**.
+8. Envía `MsgCompletedCharged` al `Addr_A` (guardado en su estado).
+9. Revisa `self.waiting_queue`: está vacía.
+10. Pasa a estado `Idle` y queda libre.
 
-- Caso rechazado:
-  1. Cliente pasa la tarjeta.
-  2. Surtidor envía `MsgAskForSale`.
-  3. La Estación determina que la tarjeta no puede pagar (límite excedido, tarjeta inválida, etc.).
-  4. El Surtidor recibe `MsgFinalDecision { approved: false, reason: Some("Límite superado") }`.
-  5. Muestra “Venta rechazada” y no despacha combustible.
+---
 
-- Concurrencia / simultaneidad:
-Si dos clientes distintos están usando dos surtidores distintos al mismo tiempo, cada Surtidor manda su propio `MsgAskForSale` con su propia `pump_addr`. Entonces la Estación puede manejar múltiples pedidos concurrentes y responder a cada uno sin mezclar aprobaciones. Esto es clave para el TP porque demuestra que el diseño contempla concurrencia real entre actores.
+- Caso Triste:
 
+1. **Vehículo A** envía `MsgClientArrived` al **Surtidor 1**.
+    - El **Surtidor 1** pasa a `Busy { current_vehicle: Addr_A }`
+    - Envía `MsgAskForSale` para A.
+2. **Vehículo B** envía `MsgClientArrived` al mismo **Surtidor 1**.
+3. El `Handler<MsgClientArrived>` del **Surtidor 1** se activa nuevamente.
+4. Detecta que `self.state` es `Busy`.
+5. Printea **"Surtidor ocupado. Encolando a Vehículo B..."**.
+6. Guarda el `MsgClientArrived` (incluyendo `Addr_B`) en `self.waiting_queue`.
+7. Mientras tanto, la **Estación** responde `MsgFinalDecision` para el **Vehículo A**.
+8. El `Handler<MsgFinalDecision>` del **Surtidor 1** se activa.
+9. Envía `MsgCompletedCharged` al **Vehículo A**.
+10. Revisa la cola:
+    - `self.waiting_queue.pop_front()` devuelve el `MsgClientArrived` del **Vehículo B**.
+11. El **Surtidor 1** se mantiene en `Busy`, pero ahora con  
+    `Busy { current_vehicle: Addr_B }`.
+12. Printea **"Atendiendo al siguiente vehículo en cola (Card: B)..."**.
+13. Envía un nuevo `MsgAskForSale` a la **Estación**, esta vez con los datos del **Vehículo B**.
+14. El ciclo se repite hasta que la cola esté vacía.
 
 ## Estación
 ### Finalidad general
