@@ -6,6 +6,23 @@ pub(crate) use crate::utils::types::{
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use crate::station::vehicle::Vehicle;
+//vehicle --> surtidor
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgClientArrived {
+    pub(crate) card_id: usize,
+    pub(crate) liters: f64,
+    pub(crate) fuel: Fuel,
+    pub vehiculo_addr: Addr<Vehicle>,
+}
+//surtidor --> vehicle
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgCompletedCharged;
+
+
 //surtidor --> estación
 #[derive(Message)]
 #[rtype(result = "()")]
