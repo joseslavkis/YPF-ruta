@@ -136,13 +136,14 @@ struct Vehicle {
     id: u32,
     card_id: usize,
     pump_addrs: Vec<Addr<Pump>>,//los surtidores disponibles
+    vec_fuel: Vec<Fuel>, //tipos de combustible disponibles
 }
 ```
 Detalles importantes del estado:
 - `card_id`: Cada vehículo tiene una tarjeta. Para simular múltiples tarjetas, simplemente spawneas múltiples actores **Vehicle**, cada uno con un `card_id` diferente.
 
 - `pump_addrs`: El **main** de la **estación** le da esta lista al crearlo, para que sepa a quién contactar.
-
+- `vec_fuel`: Tipos de combustible disponibles. El vehículo elige uno al azar cada vez que carga.
 
 ### Mensajes que recibe
 Origen: **Surtidor -> Vehículo**.
