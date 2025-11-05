@@ -1225,6 +1225,7 @@ sequenceDiagram
   SS99->>Central: MsgCoordinator(leader_id=99, region_nodes=[...])
   Note over SS98: Actualiza leader_id y reencamina estaciones
 
+
 ```
 
 ---
