@@ -1209,7 +1209,55 @@ sequenceDiagram
 *Suponiendo puertos arbitrarios*
 ![Texto alternativo](diagrama1.png)
 
+```mermaid
+flowchart LR
+  subgraph StationProc["Estación (proceso)"]
+    Pump1["Surtidor #1 (actor)"]
+    Pump2["Surtidor #2 (actor)"]
+    StationCore["Estación::Cerebro (actor)"]
+    StationConn["Estación::Oreja (TCP→SS) (task)"]
+    Pump1 --- StationCore
+    Pump2 --- StationCore
+    StationCore --- StationConn
+  end
+
+  subgraph SubserverProc["Subservidor (proceso)"]
+    SSListener["Subserver::Listener 7000 (task)"]
+    SSCore["RegionalCoordinator::Cerebro (actor)"]
+    StationConnH["StationConnection (actor, N)"]
+    PeerConnH["PeerConnection (actor, M)"]
+    CentralConn["CentralConnection (actor, TCP→:8000)"]
+    SSListener --> StationConnH
+    SSListener --> PeerConnH
+    SSCore --- StationConnH
+    SSCore --- PeerConnH
+    SSCore --- CentralConn
+  end
+
+  subgraph CentralProc["Servidor Central (proceso)"]
+    CentralListener["Central::Listener 8000 (task)"]
+    CentralCore["Central::Cerebro (actor)"]
+    AdminH["AdminConnection (actor, N)"]
+    SubserverH["SubserverConnection (actor, M)"]
+    CentralListener --> AdminH
+    CentralListener --> SubserverH
+    CentralCore --- AdminH
+    CentralCore --- SubserverH
+  end
+
+  subgraph AdminProc["Administrador (proceso)"]
+    AdminCore["Admin::Cerebro (actor)"]
+    AdminConn["ConnectionHandler (actor, TCP→:8000)"]
+    AdminCore --- AdminConn
+  end
+
+  StationConn -- "TCP:7000" --> SSListener
+  CentralConn -- "TCP:8000" --> CentralListener
+  AdminConn -- "TCP:8000" --> CentralListener
+```
+
 ---
+
 
 
 
