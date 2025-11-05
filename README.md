@@ -650,7 +650,7 @@ Mensajes internos del **algoritmo Bully**:
 - Si el subservidor detecta la caída del líder, envía `MsgElection` a todos con ID mayor.
 - Si no recibe respuesta, se autoproclama líder y envía `MsgCoordinator` a los demás y al servidor central.
 
-**Hearbeats**
+**Heartbeats**
 ```rust
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgPing { pub sender_id: u32 }
@@ -1187,6 +1187,22 @@ pub struct MsgSendReleaseLock {
 3. Admin B queda libre (`Idle`) hasta que A libere.
 4. Cuando A libera el lock, el Servidor Central notifica a B con `MsgAdminLockGranted`.
 
+```mermaid
+sequenceDiagram
+  participant Admin as Administrador
+  participant Central as Servidor Central
+
+  Admin->>Central: MsgAdminRequestLock(Card(123))
+  alt recurso libre
+    Central-->>Admin: MsgAdminLockGranted(Card(123))
+    Admin->>Central: MsgAdminUpdateLimit(Card(123), new_limit)
+    Central-->>Admin: MsgAdminUpdateResponse(success=true)
+    Admin->>Central: MsgAdminReleaseLock(Card(123))
+  else recurso ocupado
+    Central-->>Admin: MsgAdminLockDenied(reason="en uso")
+  end
+```
+
 ---
 
 # Diagramas de procesos y threads
@@ -1194,6 +1210,7 @@ pub struct MsgSendReleaseLock {
 ![Texto alternativo](diagrama1.png)
 
 ---
+
 
 
 
