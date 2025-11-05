@@ -1167,6 +1167,25 @@ pub struct MsgSendReleaseLock {
 5. El Conector lo transforma en `MsgReceivedDataResponse` y se lo pasa al Cerebro.
 6. El Administrador actualiza `display_data` y muestra los límites actuales.
 
+### Caso 2 — Feliz (bloqueo y actualización exitosa)
+1. El usuario pide modificar un límite de tarjeta: `lock tarjeta 123`.
+2. El Cerebro envía `MsgSendRequestLock(Card(123))` **->** cambia a `WaitingForLock`.
+3. Llega `MsgReceivedLockGranted` **->** estado pasa a `HasLock(Card(123))`.
+4. El usuario ejecuta `set-limit tarjeta 123 50000`.
+5. Se envía `MsgSendUpdateLimit(Card(123), 50000)` al Conector **->** TCP al Servidor Central.
+6. El Servidor Central valida, actualiza, y devuelve `MsgAdminUpdateResponse(success=true)`.
+7. Llega `MsgReceivedUpdateResponse(success=true)` **->** confirma en consola y libera el lock.
+
+### Caso 3 — Error (intento de update sin lock)
+1. El usuario intenta cambiar un límite sin haber bloqueado previamente.
+2. El Servidor Central responde con `MsgAdminUpdateResponse(success=false, reason="Lock no otorgado")`.
+3. El Cerebro muestra el mensaje de error y mantiene el estado `Idle`.
+
+### Caso 4 — Competencia entre administradores (espera por lock)
+1. Admin A solicita lock sobre `Company(77)` **->** concedido.
+2. Admin B solicita el mismo lock **->** recibe `MsgReceivedLockDenied("recurso en uso")`.
+3. Admin B queda libre (`Idle`) hasta que A libere.
+4. Cuando A libera el lock, el Servidor Central notifica a B con `MsgAdminLockGranted`.
 
 ---
 
@@ -1175,6 +1194,7 @@ pub struct MsgSendReleaseLock {
 ![Texto alternativo](diagrama1.png)
 
 ---
+
 
 
 
