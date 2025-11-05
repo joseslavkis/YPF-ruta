@@ -1220,7 +1220,6 @@ sequenceDiagram
   Note over SS_old: Falla líder (no responde PONG)
   SS99->>SS_old: Ping (timeout)
   SS99->>SS98: MsgElection(99)
-  SS98-->>SS99: ActMsgOk(98) (opcional según variante)
   Note over SS99: No hay IDs mayores vivos → se proclama
   SS99->>SS98: MsgCoordinator(leader_id=99)
   SS99->>Central: MsgCoordinator(leader_id=99, region_nodes=[...])
@@ -1229,6 +1228,7 @@ sequenceDiagram
 ```
 
 ---
+
 
 
 
