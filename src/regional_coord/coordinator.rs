@@ -145,6 +145,8 @@ impl Actor for RegionalCoordinator {
     }
 }
 
+
+
 async fn launch_central_connector(
     coord_id: usize,
     cerebro_addr: Addr<RegionalCoordinator>,
@@ -165,54 +167,16 @@ async fn launch_central_connector(
 
                 loop {
                     tokio::select! {
-                        //lee del receiver, cerebro --> oreja --> red
+                        //parte de escritura (osea de cerebro --> oreja --> central)
                         Some(msg_to_send) = receiver.recv() => {
-                            let payload = match bincode::serialize(&msg_to_send) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    println!("[Coord. {} CentralConn]: Error al serializar: {}", coord_id, e);
-                                    continue;
-                                }
-                            };
-
-                            let len = payload.len() as u32;
-                            if writer.write_u32(len).await.is_err() {
-                                println!("[Coord. {} CentralConn]: Error al escribir longitud.", coord_id);
-                                break;
-                            }
-                            if writer.write_all(&payload).await.is_err() {
-                                println!("[Coord. {} CentralConn]: Error al escribir payload.", coord_id);
+                            if !handle_outgoing(coord_id, &mut writer, msg_to_send).await {
                                 break;
                             }
                         }
-
-                        //red --> oreja --> cerebro
-                        res = reader.read_u32() => {
-                            match res {
-                                Ok(len) if len > 0 => {
-                                    let mut buf = vec![0u8; len as usize];
-                                    if let Err(e) = reader.read_exact(&mut buf).await {
-                                        println!("[Coord. {} CentralConn]: Error al leer payload: {}.", coord_id, e);
-                                        break;
-                                    }
-
-                                    match bincode::deserialize::<CentralToSubserverMsg>(&buf) {
-                                        Ok(msg_from_central) => {
-                                            cerebro_addr.do_send(ActMsgCentralMessage(msg_from_central));
-                                        }
-                                        Err(e) => {
-                                            println!("[Coord. {} CentralConn]: Mensaje desconocido recibido: {}.", coord_id, e);
-                                        }
-                                    }
-                                }
-                                Ok(_) => {
-                                    println!("[Coord. {} CentralConn]: Servidor Central cerró conexión (len 0).", coord_id);
-                                    break;
-                                }
-                                Err(e) => {
-                                    println!("[Coord. {} CentralConn]: Error de red: {}.", coord_id, e);
-                                    break;
-                                }
+                        //parte de lectura (osea de central --> oreja --> cerebro)
+                        res = async { handle_incoming(coord_id, &mut reader, &cerebro_addr).await } => {
+                            if !res {
+                                break;
                             }
                         }
                     }
@@ -227,7 +191,6 @@ async fn launch_central_connector(
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
-
 
 async fn launch_unified_server (coord_id: usize, coordinator_addr: Addr<RegionalCoordinator>, listen_addr: SocketAddr) {
     let listener = match TcpListener::bind(listen_addr).await {
@@ -310,6 +273,70 @@ async fn handle_incoming_connection(coord_id: usize, coordinator_addr: Addr<Regi
                 peer_id: handshake.id,
                 addr: peer_conn,
             });
+        }
+    }
+}
+
+async fn handle_outgoing(
+    coord_id: usize,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    msg_to_send: SubserverToCentralMsg,
+) -> bool {
+    let payload = match bincode::serialize(&msg_to_send) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("[Coord. {} CentralConn]: Error al serializar: {}", coord_id, e);
+            return true;
+        }
+    };
+
+    let len = payload.len() as u32;
+    if writer.write_u32(len).await.is_err() {
+        println!("[Coord. {} CentralConn]: Error al escribir longitud.", coord_id);
+        return false;
+    }
+    if writer.write_all(&payload).await.is_err() {
+        println!("[Coord. {} CentralConn]: Error al escribir payload.", coord_id);
+        return false;
+    }
+    true
+}
+
+async fn handle_incoming(
+    coord_id: usize,
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    cerebro_addr: &Addr<RegionalCoordinator>,
+) -> bool {
+    match reader.read_u32().await {
+        Ok(len) if len > 0 => {
+            let mut buf = vec![0u8; len as usize];
+            if let Err(e) = reader.read_exact(&mut buf).await {
+                println!("[Coord. {} CentralConn]: Error al leer payload: {}.", coord_id, e);
+                return false;
+            }
+            match bincode::deserialize::<CentralToSubserverMsg>(&buf) {
+                Ok(msg_from_central) => {
+                    cerebro_addr.do_send(ActMsgCentralMessage(msg_from_central));
+                }
+                Err(e) => {
+                    println!(
+                        "[Coord. {} CentralConn]: Mensaje desconocido recibido: {}.",
+                        coord_id, e
+                    );
+                }
+            }
+            true
+        }
+        Ok(_) => {
+            println!(
+                "[Coord. {} CentralConn]: Servidor Central cerró conexión (len 0).",
+                coord_id
+            );
+            false
+        }
+        Err(e) => {
+            println!("[Coord. {} CentralConn]: Error de red: {}.", coord_id, e);
+            false
         }
     }
 }
@@ -404,7 +431,6 @@ impl Handler<ActMsgSendToCentral> for RegionalCoordinator {
             }
         } else {
             println!("[Coord. {}] (Cerebro): Intentando enviar a Central, pero no hay conexión.", self.id);
-            // TODO: Podrías encolar el mensaje para reintentar?
         }
     }
 }
