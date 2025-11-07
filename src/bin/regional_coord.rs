@@ -13,7 +13,15 @@ async fn main() {
 
     let config_map = extract_config_map();
 
-    RegionalCoordinator::new(coord_id as usize, config_map).start();
+    let coordinator = match RegionalCoordinator::new(coord_id as usize, config_map) {
+        Ok(coord) => coord,
+        Err(e) => {
+            eprintln!("[Coord. {}]: Error al crear RegionalCoordinator: {}", coord_id, e);
+            std::process::exit(1);
+        }
+    };
+
+    coordinator.start();
 
     println!("[Coord. {}]: Actor Cerebro (RegionalCoordinator) iniciado.", coord_id);
 

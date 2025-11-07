@@ -36,6 +36,12 @@ pub enum SubserverClientType {
     PeerSubserver,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum CentralServerClientType {
+    RegionalCoordinator,
+    AdminClient,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CentralCardData {
     pub company_id: usize,

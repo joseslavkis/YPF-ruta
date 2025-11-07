@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::regional_coord::peer_connection::PeerConnection;
 use crate::regional_coord::station_connection::StationConnection;
 use crate::station::vehicle::Vehicle;
-use crate::utils::types::SubserverClientType;
+use crate::utils::types::{CentralServerClientType, SubserverClientType};
 
 
 //oreja(subservidor) --> cerebro(subservidor)
@@ -57,9 +57,10 @@ pub enum SubserverToStationMsg {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum SubserverToCentralMsg {
-    Handshake(MsgHandshakeSubserver),
+    Handshake(MsgHandshakeCentralServer),
     ReportBulk(MsgReportBulk),
-    //todo!: otros mensajes
+    BalanceCheckQuery(MsgBalanceCheckQuery),
+    Coordinator(MsgCoordinator),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -67,6 +68,13 @@ pub enum CentralToSubserverMsg {
     BalanceCheckResponse(MsgBalanceCheckResponse),
     GlobalCacheUpdate(MsgGlobalCacheUpdate),
 }
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MsgHandshakeCentralServer {
+    pub client_type: CentralServerClientType,
+    pub id: u32,
+}
+
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MsgHandshakeSubserver {
@@ -95,6 +103,30 @@ pub enum PeerToPeerMsg {
     Ping(u32),
     Pong(u32),
 }
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct MsgCoordinator {
+    pub leader_id: u32,
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgCentralConnected;
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgCentralDisconnected;
+
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgCentralMessage(pub CentralToSubserverMsg);
+
+
+//Subserver --> Central
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgSendToCentral(pub SubserverToCentralMsg);
 
 #[derive(Message)]
 #[rtype(result = "()")]
@@ -289,7 +321,7 @@ pub struct ActMsgRegisterPeer {
 pub struct ActMsgBulkTimeout;
 
 //Consulta síncrona para una venta en "Zona de Riesgo".
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct MsgBalanceCheckQuery {
     pub card_id: usize,
     pub transaction_id: u64,
