@@ -6,7 +6,101 @@ pub(crate) use crate::utils::types::{
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use crate::regional_coord::peer_connection::PeerConnection;
+use crate::regional_coord::station_connection::StationConnection;
 use crate::station::vehicle::Vehicle;
+use crate::utils::types::SubserverClientType;
+
+
+//oreja(subservidor) --> cerebro(subservidor)
+//envuelve la peticion TCP de validación de pago de una estación
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgStationPaymentRequest {
+    pub station_id: u32,
+    pub request: MsgPaymentRequest,
+}
+
+//oreja (Subservidor) -> cerebro (Subservidor)
+//envuelve el reporte TCP de ventas offline de una Estación.
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgStationOfflineSale {
+    pub station_id: u32,
+    pub sale: OfflineSale,
+}
+
+// Cerebro (Subservidor) -> Oreja (StationConnection)
+//envía una respuesta serializada de vuelta a la estación.
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgSendToStation(pub SubserverToStationMsg);
+
+//oreja (subservidor) --> cerebro (subservidor)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgStationDisconnected {
+    pub station_id: u32,
+}
+//enum para mensajes de estación a subserver (para deserialización en oreja)
+#[derive(Serialize, Deserialize, Debug)]
+pub enum StationToSubserverMsg {
+    PaymentRequest(MsgPaymentRequest),
+    ReportOfflineSale(MsgReportOfflineSale),
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum SubserverToStationMsg {
+    PaymentResponse(MsgPaymentResponse),
+    SyncAck(MsgSyncAck),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum SubserverToCentralMsg {
+    Handshake(MsgHandshakeSubserver),
+    ReportBulk(MsgReportBulk),
+    //todo!: otros mensajes
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum CentralToSubserverMsg {
+    BalanceCheckResponse(MsgBalanceCheckResponse),
+    GlobalCacheUpdate(MsgGlobalCacheUpdate),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MsgHandshakeSubserver {
+    pub client_type: SubserverClientType,
+    pub id: u32,
+}
+
+//oreja(subservidor) --> cerebro(subservidor)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgPeerMessage {
+    pub peer_id: u32,
+    pub msg: PeerToPeerMsg,
+}
+
+//cerebro(subservidor) --> oreja(subservidor)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgSendToPeer(pub PeerToPeerMsg);
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum PeerToPeerMsg {
+    Election(u32),
+    Ok(u32),
+    Coordinator(u32),
+    Ping(u32),
+    Pong(u32),
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgPeerDisconnected {
+    pub peer_id: u32,
+}
 //vehicle --> surtidor
 
 #[derive(Message)]
@@ -21,7 +115,6 @@ pub struct MsgClientArrived {
 #[derive(Message)]
 #[rtype(result = "()")]
 pub struct MsgCompletedCharged;
-
 
 //surtidor --> estación
 #[derive(Message)]
@@ -64,11 +157,7 @@ pub struct MsgConnectionLost;
 #[rtype(result = "()")]
 pub struct MsgConnectionRestored;
 
-//Oreja (Subservidor) -> Cerebro (Subservidor)
-//Envuelve la petición tcp de una Estación.
-#[derive(Message, Debug)]
-#[rtype(result = "MsgPaymentResponse")] // Devuelve el struct de red
-pub struct ActMsgPaymentRequest(pub MsgPaymentRequest);
+
 
 //Oreja (Subservidor) -> Cerebro (Subservidor)
 //Envuelve el reporte TCP de ventas offline de una Estación.
@@ -170,10 +259,34 @@ pub struct MsgSyncAck {
 
 //Subservidor -> Servidor Central (TCP)
 //Reporte periódico de gastos (Bulk por Umbral o Timeout).
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct MsgReportBulk {
+    pub subserver_id: usize,
     pub bulks: HashMap<usize, u64>, //(card_id, monto_a_reportar)
 }
+
+//mensajes actix interno
+//oreja del subserver --> cerebro del subserver
+//una estación se conecta
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgRegisterStation {
+    pub station_id: u32,
+    pub addr: Addr<StationConnection>,
+}
+
+//oreja del subserver --> cerebro del subserver
+//un subservidor par se conecta
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgRegisterPeer {
+    pub peer_id: u32,
+    pub addr: Addr<PeerConnection>,
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgBulkTimeout;
 
 //Consulta síncrona para una venta en "Zona de Riesgo".
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -186,7 +299,7 @@ pub struct MsgBalanceCheckQuery {
 
 //Servidor Central -> Subservidor (TCP)
 //Respuesta a un MsgBalanceCheckQuery.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MsgBalanceCheckResponse {
     pub card_id: usize,
     pub transaction_id: u64,
@@ -206,7 +319,8 @@ pub struct MsgAdminRequestData {
 
 //Servidor Central -> Subservidor (TCP)
 //Propagación proactiva de un cambio de límite.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(Debug)]
 pub struct MsgGlobalCacheUpdate {
     pub card_id: usize,
     pub data: FullCardData,

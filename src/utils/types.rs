@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use crate::utils::messages::{MsgPaymentRequest, MsgPaymentResponse, MsgReportOfflineSale, MsgSyncAck};
 
 pub type CardId = usize;
 pub type CompanyId = usize;
@@ -27,6 +28,12 @@ pub struct FullCardData {
     pub soft_limit_price: u64,
     pub hard_limit_price: u64,
     pub last_known_global_spent: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum SubserverClientType {
+    Station,
+    PeerSubserver,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
