@@ -1,6 +1,5 @@
 use crate::regional_coord::coordinator::RegionalCoordinator;
 use crate::utils::messages::*;
-use crate::utils::types::*;
 use actix::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -31,7 +30,7 @@ impl StationConnection {
 impl Actor for StationConnection {
     type Context = Context<Self>;
 
-    fn started(&mut self, ctx: &mut Self::Context) {
+    fn started(&mut self, _ctx: &mut Self::Context) {
         println!("[StationConn {}] Actor iniciado", self.station_id);
 
         let stream = match self.stream.take() {

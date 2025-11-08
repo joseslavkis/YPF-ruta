@@ -29,3 +29,7 @@ path = "src/bin/station.rs"
 [[bin]]
 name = "regional_coord"
 path = "src/bin/regional_coord.rs"
+
+[[bin]]
+name = "central_server"
+path = "src/bin/central_server.rs"

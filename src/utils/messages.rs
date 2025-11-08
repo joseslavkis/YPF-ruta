@@ -104,6 +104,8 @@ pub enum PeerToPeerMsg {
     Pong(u32),
 }
 
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct MsgCoordinator {
     pub leader_id: u32,
@@ -291,6 +293,8 @@ pub struct MsgSyncAck {
 
 //Subservidor -> Servidor Central (TCP)
 //Reporte periódico de gastos (Bulk por Umbral o Timeout).
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct MsgReportBulk {
     pub subserver_id: usize,
@@ -321,6 +325,8 @@ pub struct ActMsgRegisterPeer {
 pub struct ActMsgBulkTimeout;
 
 //Consulta síncrona para una venta en "Zona de Riesgo".
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct MsgBalanceCheckQuery {
     pub card_id: usize,
@@ -343,6 +349,8 @@ pub struct MsgBalanceCheckResponse {
 
 //Administrador -> Servidor Central (TCP)
 //Pide los datos de su compañía.
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgAdminRequestData {
     pub admin_id: u32,
@@ -366,6 +374,8 @@ pub struct MsgAdminDataResponse {
 }
 
 //Administrador -> Servidor Central (TCP)
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgAdminRequestLock {
     pub admin_id: u32,
@@ -386,6 +396,8 @@ pub struct MsgAdminLockDenied {
 }
 
 //Administrador -> Servidor Central (TCP)
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgAdminUpdateLimit {
     pub admin_id: u32,
@@ -394,6 +406,8 @@ pub struct MsgAdminUpdateLimit {
 }
 
 //Servidor Central -> Administrador (TCP)
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgAdminUpdateResponse {
     pub resource: LockedResource,
@@ -402,6 +416,8 @@ pub struct MsgAdminUpdateResponse {
 }
 
 //Administrador -> Servidor Central (TCP)
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgAdminReleaseLock {
     pub admin_id: u32,
