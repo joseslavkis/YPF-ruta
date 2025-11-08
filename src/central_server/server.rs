@@ -131,19 +131,42 @@ async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut strea
     }
 }
 
+/// Handler del mensaje que reporta gastos desde los coordinadores regionales.
+/// Actualiza los gastos para la tarjeta y la compañía correspondiente.
 impl Handler<MsgReportBulk> for CentralServer {
     type Result = ();
 
     fn handle(&mut self, msg: MsgReportBulk, _ctx: &mut Context<Self>) -> Self::Result {
-        // Implementar
+        let mut company_id: usize = 0;
+
+        msg.bulks.into_iter().for_each(|(card_id, delta)| {
+            self.all_cards.entry(card_id).and_modify(|card_data| {
+                card_data.current_spent += delta;
+                company_id = card_data.company_id;
+            });
+            self.all_companies.entry(company_id).and_modify(|company_data| {
+                company_data.current_global_spent += delta;
+            });
+        });
     }
 }
+
 
 impl Handler<MsgBalanceCheckQuery> for CentralServer {
     type Result = ();
 
     fn handle(&mut self, msg: MsgBalanceCheckQuery, _ctx: &mut Context<Self>) -> Self::Result {
-        // Implementar
+        if let Some(card) = self.all_cards.get(&msg.card_id) {
+            if msg.amount_price <= card.hard_limit {
+                // Creo que hay que chequear soft limit
+                println!("[Central] Card {} allowed for amount {}", msg.card_id, msg.amount_price);
+            } else {
+                println!("[Central] Card {} denied: amount {} exceeds hard limit {}", msg.card_id, msg.amount_price, card.hard_limit);
+            }
+        } else {
+            // Manejar caso de tarjeta no encontrada
+            println!("[Central] Card {} not found", msg.card_id);
+        }
     }
 }
 

@@ -226,7 +226,6 @@ async fn launch_unified_server (coord_id: usize, coordinator_addr: Addr<Regional
 }
 
 async fn handle_incoming_connection(coord_id: usize, coordinator_addr: Addr<RegionalCoordinator>, mut stream: TcpStream) {
-
     let len = match stream.read_u32().await {
         Ok(l) => l,
         Err(e) => {
