@@ -22,7 +22,7 @@ async fn main() {
 
     let mut candidates: Vec<&ProcesoInfo> = config_map
         .values()
-        .filter(|info| info.role == "candidato_a_subservidor")
+        .filter(|info| info.role == "subservidor")
         .collect();
 
     candidates.sort_by_key(|info| info.id);
@@ -31,7 +31,7 @@ async fn main() {
         Some(info) => info,
         None => {
             eprintln!(
-                "[Estación {}] Error: No se encontró ningún 'candidato_a_subservidor' en map.json",
+                "[Estación {}] Error: No se encontró ningún 'subservidor' en map.json",
                 station_id
             );
             std::process::exit(1);
