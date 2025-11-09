@@ -30,6 +30,25 @@ pub enum CentralToAdminMsg {
     UpdateResponse(MsgAdminUpdateResponse),
 }
 
+// task de STDIN -> Cerebro del admin
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgCliCommand(pub String);
+
+// oreja del admin -> Cerebro del admin
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgAdminResponse(pub CentralToAdminMsg);
+
+// oreja del admin -> Cerebro del admin
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgAdminConnected;
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgToAdminDisconnected;
+
 // Oreja (SubserverConnection) --> Cerebro (CentralServer)
 #[derive(Message)]
 #[rtype(result = "()")]
