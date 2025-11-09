@@ -1,9 +1,9 @@
 use actix::prelude::*;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use crate::central_server::server::CentralServer;
-use crate::utils::messages::{ActMsgSubserverDisconnected, SubserverToCentralMsg};
+use crate::utils::messages::{ActMsgSendToSubserver, ActMsgSubserverDisconnected, SubserverToCentralMsg};
 
 pub struct SubserverConnection {
     subserver_id: usize,
@@ -89,6 +89,48 @@ async fn subserver_read_loop(
                 println!("[SubserverConn {}] Error de lectura (desconexión): {}", subserver_id, e);
                 break;
             }
+        }
+    }
+}
+
+//recibe órdenes del Cerebro y las escribe en el socket.
+impl Handler<ActMsgSendToSubserver> for SubserverConnection {
+    type Result = ResponseActFuture<Self, ()>;
+
+    fn handle(&mut self, msg: ActMsgSendToSubserver, _ctx: &mut Context<Self>) -> Self::Result {
+        if let Some(mut writer) = self.writer.take() {
+            let subserver_id = self.subserver_id;
+
+            Box::pin(
+                async move {
+                    let mut should_stop = false;
+
+                    //serializa el enum CentralToSubserverMsg
+                    if let Ok(payload) = bincode::serialize(&msg.0) {
+                        let len = payload.len() as u32;
+
+                        if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                            println!("[SubserverConn {}] Error enviando mensaje", subserver_id);
+                            should_stop = true;
+                        } else {
+                            writer.flush().await.ok();
+                            println!("[SubserverConn {}] Mensaje enviado al subservidor", subserver_id);
+                        }
+                    }
+
+                    (writer, should_stop)
+                }
+                    .into_actor(self)
+                    .map(|(w, should_stop), act, ctx| {
+                        if should_stop {
+                            ctx.stop();
+                        } else {
+                            act.writer = Some(w);
+                        }
+                    }),
+            )
+        } else {
+            Box::pin(fut::ready(()))
         }
     }
 }

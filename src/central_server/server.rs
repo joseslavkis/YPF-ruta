@@ -131,7 +131,7 @@ async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut strea
         eprintln!("[Central] Error leyendo payload handshake: {}", e);
         return;
     }
-    
+
     match bincode::deserialize::<MsgHandshakeCentralServer>(&buf) {
         Ok(handshake) => {
             println!("[Central] Handshake recibido: client_type={:?} id={}", handshake.client_type, handshake.id);
@@ -192,6 +192,31 @@ impl Handler<ActMsgAdminDisconnected> for CentralServer {
         println!("[Central {}] Admin {} desconectado.", self.id, msg.admin_id);
         self.active_admins.remove(&msg.admin_id);
         // todo!: Liberar locks que este admin pudiera tener
+    }
+}
+
+impl Handler<ActMsgAdminRequest> for CentralServer {
+    type Result = ();
+
+    fn handle(&mut self, msg: ActMsgAdminRequest, _ctx: &mut Context<Self>) -> Self::Result {
+        match msg.0 {
+            AdminToCentralMsg::RequestData(req) => {
+                println!("[Central {}] Admin {} pide datos de compañía {}", self.id, req.admin_id, req.company_id);
+                //todo!: implementar lógica de envío de datos
+            }
+            AdminToCentralMsg::RequestLock(req) => {
+                println!("[Central {}] Admin {} pide lock sobre {:?}", self.id, req.admin_id, req.resource);
+                //todo!: implementar lógica de locks
+            }
+            AdminToCentralMsg::UpdateLimit(req) => {
+                println!("[Central {}] Admin {} actualiza límite de {:?}", self.id, req.admin_id, req.resource);
+                //todo!: implementar lógica de actualización y propagación
+            }
+            AdminToCentralMsg::ReleaseLock(req) => {
+                println!("[Central {}] Admin {} libera lock sobre {:?}", self.id, req.admin_id, req.resource);
+                //todo!: implementar lógica de liberación de locks
+            }
+        }
     }
 }
 
