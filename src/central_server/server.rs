@@ -7,6 +7,7 @@ use crate::utils::messages::*;
 use crate::utils::types::*;
 use crate::central_server::subserver_connection::SubserverConnection;
 use crate::central_server::admin_connection::AdminConnection;
+use crate::config::ProcesoInfo;
 
 #[derive(Clone, Debug)]
 pub struct CentralCardData {
@@ -36,8 +37,8 @@ pub struct LockRequest {
 }
 
 pub struct CentralServer {
-    id: u32,
-    map: HashMap<u32, (String, SocketAddr)>,
+    id: usize,
+    map: HashMap<usize, ProcesoInfo>,
     all_companies: HashMap<usize, CentralCompanyData>,
     all_cards: HashMap<usize, CentralCardData>,
     active_subservers: HashMap<u32, Addr<SubserverConnection>>,
@@ -45,6 +46,7 @@ pub struct CentralServer {
     locked_resources: HashMap<LockedResource, u32>,
     lock_wait_queue: HashMap<LockedResource, VecDeque<LockRequest>>,
 }
+
 
 impl Actor for CentralServer {
     type Context = Context<Self>;
@@ -63,8 +65,29 @@ impl Actor for CentralServer {
 }
 
 impl CentralServer {
+
+    pub fn new(id: usize, map: HashMap<usize, ProcesoInfo>) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            id,
+            map,
+            all_companies: HashMap::new(),
+            all_cards: HashMap::new(),
+            active_subservers: HashMap::new(),
+            active_admins: HashMap::new(),
+            locked_resources: HashMap::new(),
+            lock_wait_queue: HashMap::new(),
+        })
+    }
+    
     fn get_my_listen_addr(&self) -> Option<SocketAddr> {
-        self.map.get(&self.id).map(|(_, addr)| *addr)
+        self.map
+            .values()
+            .find(|info| info.role == "central_server" && info.id == self.id)
+            .and_then(|info| {
+                format!("{}:{}", info.ip, info.port)
+                    .parse::<SocketAddr>()
+                    .ok()
+            })
     }
 }
 
