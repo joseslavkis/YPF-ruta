@@ -8,7 +8,6 @@ use crate::utils::types::*;
 use crate::central_server::subserver_connection::SubserverConnection;
 use crate::central_server::admin_connection::AdminConnection;
 use crate::config::ProcesoInfo;
-
 #[derive(Clone, Debug)]
 pub struct CentralCardData {
     pub company_id: usize,
@@ -132,48 +131,67 @@ async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut strea
         eprintln!("[Central] Error leyendo payload handshake: {}", e);
         return;
     }
+    
+    match bincode::deserialize::<MsgHandshakeCentralServer>(&buf) {
+        Ok(handshake) => {
+            println!("[Central] Handshake recibido: client_type={:?} id={}", handshake.client_type, handshake.id);
 
-    match bincode::deserialize::<SubserverToCentralMsg>(&buf) {
-        let len = match stream.read_u32().await {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("[Central] Error leyendo longitud del mensaje: {}", e);
-                return;
-            }
-        };
-
-        let mut buf = vec![0u8; len as usize];
-        if let Err(e) = stream.read_exact(&mut buf).await {
-            eprintln!("[Central] Error leyendo payload handshake: {}", e);
-            return;
-        }
-
-        match bincode::deserialize::<SubserverToCentralMsg>(&buf) {
-            Ok(SubserverToCentralMsg::Handshake(handshake)) => {
-                println!("[Central] Handshake recibido: client_type={:?} id={}", handshake.client_type, handshake.id);
-                match handshake.client_type {
-                    CentralServerClientType::RegionalCoordinator => {
-                    let subserver_conn = SubserverConnection::new(handshake.id, stream, central_addr.clone());
-                    let addr = subserver_conn.start();
-                    central_addr.do_send(RegisterSubserver {
+            match handshake.client_type {
+                CentralServerClientType::RegionalCoordinator => {
+                    let conn = SubserverConnection::new(handshake.id as usize, stream, central_addr.clone());
+                    let addr = conn.start();
+                    central_addr.do_send(ActMsgRegisterSubserver {
                         subserver_id: handshake.id,
                         addr,
                     });
                 }
                 CentralServerClientType::AdminClient => {
-                    let admin_conn = AdminConnection::new(handshake.id, stream, central_addr.clone());
-                    let addr = admin_conn.start();
-                    central_addr.do_send(RegisterAdmin {
+                    let conn = AdminConnection::new(handshake.id, stream, central_addr.clone());
+                    let addr = conn.start();
+                    central_addr.do_send(ActMsgRegisterAdmin {
                         admin_id: handshake.id,
                         addr,
                     });
                 }
             }
         }
-            Err(e) => {
-                eprintln!("[Central] Error deserializando mensaje de handshake: {}", e);
-            }
+        Err(e) => {
+            eprintln!("[Central] Error deserializando handshake: {}", e);
         }
+    }
+}
+
+
+impl Handler<ActMsgRegisterSubserver> for CentralServer {
+    type Result = ();
+    fn handle(&mut self, msg: ActMsgRegisterSubserver, _ctx: &mut Context<Self>) -> Self::Result {
+        println!("[Central {}] Subservidor {} conectado y registrado.", self.id, msg.subserver_id);
+        self.active_subservers.insert(msg.subserver_id, msg.addr);
+    }
+}
+
+impl Handler<ActMsgSubserverDisconnected> for CentralServer {
+    type Result = ();
+    fn handle(&mut self, msg: ActMsgSubserverDisconnected, _ctx: &mut Context<Self>) -> Self::Result {
+        println!("[Central {}] Subservidor {} desconectado.", self.id, msg.subserver_id);
+        self.active_subservers.remove(&msg.subserver_id);
+    }
+}
+
+impl Handler<ActMsgRegisterAdmin> for CentralServer {
+    type Result = ();
+    fn handle(&mut self, msg: ActMsgRegisterAdmin, _ctx: &mut Context<Self>) -> Self::Result {
+        println!("[Central {}] Admin {} conectado y registrado.", self.id, msg.admin_id);
+        self.active_admins.insert(msg.admin_id, msg.addr);
+    }
+}
+
+impl Handler<ActMsgAdminDisconnected> for CentralServer {
+    type Result = ();
+    fn handle(&mut self, msg: ActMsgAdminDisconnected, _ctx: &mut Context<Self>) -> Self::Result {
+        println!("[Central {}] Admin {} desconectado.", self.id, msg.admin_id);
+        self.active_admins.remove(&msg.admin_id);
+        // todo!: Liberar locks que este admin pudiera tener
     }
 }
 
