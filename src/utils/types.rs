@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use crate::utils::messages::{MsgPaymentRequest, MsgPaymentResponse, MsgReportOfflineSale, MsgSyncAck};
 
 pub type CardId = usize;
 pub type CompanyId = usize;

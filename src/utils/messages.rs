@@ -6,11 +6,74 @@ pub(crate) use crate::utils::types::{
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use crate::central_server::admin_connection::AdminConnection;
+use crate::central_server::subserver_connection::SubserverConnection;
 use crate::regional_coord::peer_connection::PeerConnection;
 use crate::regional_coord::station_connection::StationConnection;
 use crate::station::vehicle::Vehicle;
 use crate::utils::types::{CentralServerClientType, SubserverClientType};
 
+
+#[derive(Serialize, Deserialize)]
+pub enum AdminToCentralMsg {
+    RequestData(MsgAdminRequestData),
+    RequestLock(MsgAdminRequestLock),
+    UpdateLimit(MsgAdminUpdateLimit),
+    ReleaseLock(MsgAdminReleaseLock),
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum CentralToAdminMsg {
+    DataResponse(MsgAdminDataResponse),
+    LockGranted(MsgAdminLockGranted),
+    LockDenied(MsgAdminLockDenied),
+    UpdateResponse(MsgAdminUpdateResponse),
+}
+
+// Oreja (SubserverConnection) --> Cerebro (CentralServer)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgRegisterSubserver {
+    pub subserver_id: u32,
+    pub addr: Addr<SubserverConnection>,
+}
+
+// Oreja (SubserverConnection) --> Cerebro (CentralServer)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgSubserverDisconnected {
+    pub subserver_id: u32,
+}
+
+// Cerebro (CentralServer) --> Oreja (SubserverConnection)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgSendToSubserver(pub CentralToSubserverMsg);
+
+// Oreja (AdminConnection) --> Cerebro (CentralServer)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgRegisterAdmin {
+    pub admin_id: u32,
+    pub addr: Addr<AdminConnection>,
+}
+
+// Oreja (AdminConnection) --> Cerebro (CentralServer)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgAdminDisconnected {
+    pub admin_id: u32,
+}
+
+// Cerebro (CentralServer) --> Oreja (AdminConnection)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgSendToAdmin(pub CentralToAdminMsg);
+
+// Oreja (AdminConnection) --> Cerebro (CentralServer)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgAdminRequest(pub AdminToCentralMsg);
 
 //oreja(subservidor) --> cerebro(subservidor)
 //envuelve la peticion TCP de validación de pago de una estación
@@ -67,6 +130,7 @@ pub enum SubserverToCentralMsg {
 pub enum CentralToSubserverMsg {
     BalanceCheckResponse(MsgBalanceCheckResponse),
     GlobalCacheUpdate(MsgGlobalCacheUpdate),
+    //todo: mas mensajes
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -104,6 +168,8 @@ pub enum PeerToPeerMsg {
     Pong(u32),
 }
 
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct MsgCoordinator {
     pub leader_id: u32,
@@ -291,6 +357,8 @@ pub struct MsgSyncAck {
 
 //Subservidor -> Servidor Central (TCP)
 //Reporte periódico de gastos (Bulk por Umbral o Timeout).
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct MsgReportBulk {
     pub subserver_id: usize,
@@ -321,6 +389,8 @@ pub struct ActMsgRegisterPeer {
 pub struct ActMsgBulkTimeout;
 
 //Consulta síncrona para una venta en "Zona de Riesgo".
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct MsgBalanceCheckQuery {
     pub card_id: usize,
@@ -343,6 +413,8 @@ pub struct MsgBalanceCheckResponse {
 
 //Administrador -> Servidor Central (TCP)
 //Pide los datos de su compañía.
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgAdminRequestData {
     pub admin_id: u32,
@@ -360,12 +432,16 @@ pub struct MsgGlobalCacheUpdate {
 //Servidor Central -> Administrador (TCP)
 //Respuesta a MsgAdminRequestData.
 #[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Debug)]
+#[derive(Clone)]
 pub struct MsgAdminDataResponse {
     pub company_data: CentralCompanyData,
     pub cards_data: HashMap<usize, CentralCardData>,
 }
 
 //Administrador -> Servidor Central (TCP)
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgAdminRequestLock {
     pub admin_id: u32,
@@ -380,12 +456,15 @@ pub struct MsgAdminLockGranted {
 
 //Servidor Central -> Administrador (TCP)
 #[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Debug)]
 pub struct MsgAdminLockDenied {
     pub resource: LockedResource,
     pub reason: String,
 }
 
 //Administrador -> Servidor Central (TCP)
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgAdminUpdateLimit {
     pub admin_id: u32,
@@ -394,6 +473,8 @@ pub struct MsgAdminUpdateLimit {
 }
 
 //Servidor Central -> Administrador (TCP)
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MsgAdminUpdateResponse {
     pub resource: LockedResource,
@@ -402,7 +483,11 @@ pub struct MsgAdminUpdateResponse {
 }
 
 //Administrador -> Servidor Central (TCP)
+#[derive(Message)]
+#[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Debug)]
+#[derive(Clone)]
 pub struct MsgAdminReleaseLock {
     pub admin_id: u32,
     pub resource: LockedResource,
