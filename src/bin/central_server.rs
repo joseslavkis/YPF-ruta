@@ -1,3 +1,5 @@
+use tp_grupal_arustrados::utils::utils::extract_id;
+use tp_grupal_arustrados::utils::utils::extract_config_map;
 use actix::prelude::*;
 use std::collections::HashMap;
 use std::env;
@@ -7,7 +9,7 @@ use tp_grupal_arustrados::config::ProcesoInfo;
 
 #[actix_rt::main]
 async fn main() {
-    let server_id = extract_id();
+    let server_id = extract_id("central_server".to_string());
 
     println!("[Central {}]: Iniciando...", server_id);
 
@@ -40,33 +42,4 @@ async fn main() {
     };
     println!("\n[Central {}]: Apagando...", server_id);
     System::current().stop();
-}
-
-fn extract_config_map() -> HashMap<usize, ProcesoInfo> {
-    let config_map = match config::load_config("mapa.json") {
-        //
-        Ok(map) => map,
-        Err(e) => {
-            eprintln!("[Error]: No se pudo cargar mapa.json: {}", e);
-            std::process::exit(1);
-        }
-    };
-    config_map
-}
-
-fn extract_id() -> u32 {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Uso: cargo run --bin central_server <server_id>");
-        std::process::exit(1);
-    }
-
-    let server_id: u32 = match args[1].parse() {
-        Ok(id) => id,
-        Err(_) => {
-            eprintln!("Error: El ID '{}' no es un número válido", args[1]);
-            std::process::exit(1);
-        }
-    };
-    server_id
 }
