@@ -69,8 +69,14 @@ async fn main() {
         station_id
     );
 
-    tokio::time::sleep(Duration::from_secs(600)).await;
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => (),
+        Err(e) => {
+            eprintln!("[Estación {}]: Error al esperar Ctrl+C: {}", station_id, e);
+            std::process::exit(1);
+        }
+    };
 
-    println!("Simulación terminada.");
+    println!("\n[Estación {}]: Apagando...", station_id);
     System::current().stop();
 }
