@@ -134,22 +134,45 @@ async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut strea
     }
 
     match bincode::deserialize::<SubserverToCentralMsg>(&buf) {
-        Ok(SubserverToCentralMsg::Handshake(handshake)) => {
-            println!("[Central] Handshake recibido: client_type={:?} id={}", handshake.client_type, handshake.id);
-            match handshake.client_type {
-                CentralServerClientType::RegionalCoordinator => {
-                    // Implementar
+        let len = match stream.read_u32().await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[Central] Error leyendo longitud del mensaje: {}", e);
+                return;
+            }
+        };
+
+        let mut buf = vec![0u8; len as usize];
+        if let Err(e) = stream.read_exact(&mut buf).await {
+            eprintln!("[Central] Error leyendo payload handshake: {}", e);
+            return;
+        }
+
+        match bincode::deserialize::<SubserverToCentralMsg>(&buf) {
+            Ok(SubserverToCentralMsg::Handshake(handshake)) => {
+                println!("[Central] Handshake recibido: client_type={:?} id={}", handshake.client_type, handshake.id);
+                match handshake.client_type {
+                    CentralServerClientType::RegionalCoordinator => {
+                    let subserver_conn = SubserverConnection::new(handshake.id, stream, central_addr.clone());
+                    let addr = subserver_conn.start();
+                    central_addr.do_send(RegisterSubserver {
+                        subserver_id: handshake.id,
+                        addr,
+                    });
                 }
                 CentralServerClientType::AdminClient => {
-                    // Implementar
+                    let admin_conn = AdminConnection::new(handshake.id, stream, central_addr.clone());
+                    let addr = admin_conn.start();
+                    central_addr.do_send(RegisterAdmin {
+                        admin_id: handshake.id,
+                        addr,
+                    });
                 }
             }
         }
-        Ok(other_msg) => {
-            eprintln!("[Central] Handshake inesperado: {:?}", other_msg);
-        }
-        Err(e) => {
-            eprintln!("[Central] Error deserializando handshake: {}", e);
+            Err(e) => {
+                eprintln!("[Central] Error deserializando mensaje de handshake: {}", e);
+            }
         }
     }
 }

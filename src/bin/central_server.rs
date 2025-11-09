@@ -1,9 +1,9 @@
-use std::collections::HashMap;
 use actix::prelude::*;
+use std::collections::HashMap;
 use std::env;
+use tp_grupal_arustrados::central_server::server::CentralServer;
 use tp_grupal_arustrados::config;
 use tp_grupal_arustrados::config::ProcesoInfo;
-use tp_grupal_arustrados::central_server::server::CentralServer;
 
 #[actix_rt::main]
 async fn main() {
@@ -16,14 +16,20 @@ async fn main() {
     let server = match CentralServer::new(server_id as usize, config_map) {
         Ok(srv) => srv,
         Err(e) => {
-            eprintln!("[Central {}]: Error al crear CentralServer: {}", server_id, e);
+            eprintln!(
+                "[Central {}]: Error al crear CentralServer: {}",
+                server_id, e
+            );
             std::process::exit(1);
         }
     };
 
     server.start();
 
-    println!("[Central {}]: Actor Cerebro (CentralServer) iniciado.", server_id);
+    println!(
+        "[Central {}]: Actor Cerebro (CentralServer) iniciado.",
+        server_id
+    );
 
     match tokio::signal::ctrl_c().await {
         Ok(()) => (),
@@ -37,7 +43,8 @@ async fn main() {
 }
 
 fn extract_config_map() -> HashMap<usize, ProcesoInfo> {
-    let config_map = match config::load_config("mapa.json") { //
+    let config_map = match config::load_config("mapa.json") {
+        //
         Ok(map) => map,
         Err(e) => {
             eprintln!("[Error]: No se pudo cargar mapa.json: {}", e);
