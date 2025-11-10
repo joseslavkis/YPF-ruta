@@ -1,9 +1,6 @@
 use crate::config::ProcesoInfo;
 use crate::station::pump::Pump;
-use crate::utils::messages::{
-    ActMsgPaymentResponse, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored,
-    MsgFinalDecision, MsgPaymentRequest,
-};
+use crate::utils::messages::{ActMsgPaymentResponse, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeSubserver, MsgPaymentRequest, StationToSubserverMsg};
 use actix::prelude::*;
 use bincode;
 use std::collections::HashMap;
@@ -13,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::time::{sleep, Duration};
-use crate::utils::types::{OfflineSale, StationCardCache};
+use crate::utils::types::{OfflineSale, StationCardCache, SubserverClientType};
 
 pub struct Station {
     id: u32,
@@ -81,9 +78,25 @@ async fn launch_station_ear(
         match TcpStream::connect(subserver_addr).await {
             Ok(stream) => {
                 println!("[Estación {} Oreja]: Conectado.", station_id);
-                cerebro_addr.do_send(MsgConnectionRestored);
-
                 let (mut reader, mut writer) = stream.into_split();
+
+                let handshake = MsgHandshakeSubserver {
+                    client_type: SubserverClientType::Station,
+                    id: station_id,
+                };
+
+                if let Ok(payload) = bincode::serialize(&handshake) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        println!("[Estación {} Oreja]: Error al enviar Handshake.", station_id);
+                        break;
+                    }
+                } else {
+                    println!("[Estación {} Oreja]: Error al serializar Handshake.", station_id);
+                    break;
+                }
+
+                cerebro_addr.do_send(MsgConnectionRestored);
 
                 loop {
                     tokio::select! {
