@@ -6,6 +6,7 @@ pub(crate) use crate::utils::types::{
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use tokio::sync::oneshot;
 use crate::central_server::admin_connection::AdminConnection;
 use crate::central_server::subserver_connection::SubserverConnection;
 use crate::regional_coord::peer_connection::PeerConnection;
@@ -33,7 +34,10 @@ pub enum CentralToAdminMsg {
 // task de STDIN -> Cerebro del admin
 #[derive(Message)]
 #[rtype(result = "()")]
-pub struct ActMsgCliCommand(pub String);
+pub struct ActMsgCliCommand {
+    pub command: String,
+    pub sender: oneshot::Sender<()>,
+}
 
 // oreja del admin -> Cerebro del admin
 #[derive(Message)]

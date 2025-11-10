@@ -4,6 +4,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::oneshot;
 use crate::utils::messages::*;
 use crate::utils::types::*;
 
@@ -21,6 +22,7 @@ pub struct Administrator {
     conn_tx: Option<Sender<AdminToCentralMsg>>,
     lock_state: AdminLockState,
     is_connected: bool,
+    pending_cli_response: Option<oneshot::Sender<()>>,
 }
 
 impl Administrator {
@@ -32,37 +34,40 @@ impl Administrator {
             conn_tx: None,
             lock_state: AdminLockState::Idle,
             is_connected: false,
+            pending_cli_response: None,
         }
     }
 
-    fn handle_cli_command(&mut self, command: String) {
+    fn handle_cli_command(&mut self, command: String) -> bool {
         let parts: Vec<&str> = command.split_whitespace().collect();
         if parts.is_empty() {
-            return;
+            return true;
         }
 
         if !self.is_connected {
             println!("\n[Admin {}] Error: No conectado al Servidor Central.", self.id);
-            return;
+            return true;
         }
-        /*let tx = self.conn_tx.as_ref().unwrap();
+
+        //el false es para esperar la respuesta del server central
         match parts[0] {
             "see" => {
-                todo!();
+                false
             }
             "lock" => {
-                todo!()
+                false
             }
             "set" => {
-                todo!()
+                false
             }
             "release" => {
-                todo!()
+                false
             }
             _ => {
                 println!("Comando desconocido: '{}'", command);
+                true
             }
-        }*/
+        }
     }
 }
 
@@ -83,7 +88,18 @@ impl Actor for Administrator {
 impl Handler<ActMsgCliCommand> for Administrator {
     type Result = ();
     fn handle(&mut self, msg: ActMsgCliCommand, _ctx: &mut Context<Self>) -> Self::Result {
-        self.handle_cli_command(msg.0);
+        if let Some(tx) = self.pending_cli_response.take() {
+            let _ = tx.send(());
+        }
+        self.pending_cli_response = Some(msg.sender);
+
+        let respond_now = self.handle_cli_command(msg.command);
+
+        if respond_now {
+            if let Some(tx) = self.pending_cli_response.take() {
+                let _ = tx.send(());
+            }
+        }
     }
 }
 
@@ -93,7 +109,7 @@ impl Handler<ActMsgAdminResponse> for Administrator {
         println!("\n[Admin {}] (Cerebro): Recibida respuesta del Central.", self.id);
 
         match msg.0 {
-            CentralToAdminMsg::DataResponse(data) => { 
+            CentralToAdminMsg::DataResponse(data) => {
                 todo!()
             }
             CentralToAdminMsg::LockGranted(lock) => {
@@ -105,6 +121,11 @@ impl Handler<ActMsgAdminResponse> for Administrator {
             CentralToAdminMsg::UpdateResponse(resp) => {
                 todo!()
             }
+        }
+        //despues de imprimir la info requerida, avisa al bucle de stdin que ya puede seguir
+
+        if let Some(tx) = self.pending_cli_response.take() {
+            let _ = tx.send(());
         }
     }
 }
@@ -126,6 +147,10 @@ impl Handler<ActMsgToAdminDisconnected> for Administrator {
         println!("\n[Admin {}] (Cerebro): Desconectado del Servidor Central. Reintentando...", self.id);
         self.is_connected = false;
         self.lock_state = AdminLockState::Idle;
+
+        if let Some(tx) = self.pending_cli_response.take() {
+            let _ = tx.send(());
+        }
     }
 }
 

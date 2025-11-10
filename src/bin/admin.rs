@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::env;
 use std::net::SocketAddr;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
+use tokio::sync::oneshot;
 use tp_grupal_arustrados::admin::admin::Administrator;
 use tp_grupal_arustrados::config::ProcesoInfo;
 use tp_grupal_arustrados::utils::messages::ActMsgCliCommand;
@@ -66,10 +67,16 @@ async fn read_stdin_loop(admin_addr: Addr<Administrator>) {
                     System::current().stop();
                     break;
                 }
-                admin_addr.do_send(ActMsgCliCommand(command));
 
-                //todo: mejorar esto para que no sea un sleep
-                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+                let (tx, rx) = oneshot::channel();
+
+                admin_addr.do_send(ActMsgCliCommand {
+                    command,
+                    sender: tx,
+                });
+
+                let _ = rx.await;
+
                 print!("> ");
                 std::io::Write::flush(&mut std::io::stdout()).ok();
             }
