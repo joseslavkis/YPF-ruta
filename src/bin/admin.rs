@@ -1,16 +1,18 @@
 use std::io::Write;
 use actix::prelude::*;
 use std::collections::HashMap;
+use std::env;
 use std::net::SocketAddr;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
+use tp_grupal_arustrados::admin::admin::Administrator;
 use tp_grupal_arustrados::config::ProcesoInfo;
 use tp_grupal_arustrados::utils::messages::ActMsgCliCommand;
-use tp_grupal_arustrados::utils::utils::{extract_config_map, extract_id};
+use tp_grupal_arustrados::utils::utils::{extract_config_map};
 
 #[actix_rt::main]
 async fn main() {
-    let admin_id = extract_id("admin".to_string());
-    println!("[Admin {}]: Iniciando...", admin_id);
+    let (admin_id, company_id) = extract_ids();
+    println!("[Admin {}]: Iniciando para compañía {}...", admin_id, company_id);
 
     let config_map = extract_config_map();
 
@@ -24,7 +26,7 @@ async fn main() {
 
     println!("[Admin {}]: Conectando al Servidor Central en {}", admin_id, central_addr);
 
-    let admin_actor = Administrator::new(admin_id, central_addr).start();
+    let admin_actor = Administrator::new(admin_id, central_addr, company_id as usize).start();
 
     println!("[Admin {}]: Actor Cerebro (Administrator) iniciado.", admin_id);
     println!("--- Comandos disponibles (ACA VAMOS A IMPRIMIR LOS COMANDOS DISPONIBLES) ---");
@@ -65,8 +67,8 @@ async fn read_stdin_loop(admin_addr: Addr<Administrator>) {
                     break;
                 }
                 admin_addr.do_send(ActMsgCliCommand(command));
-                
-                //todo!: sacar este sleep y cambiarlo por algo mas elegante
+
+                //todo: mejorar esto para que no sea un sleep
                 tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
                 print!("> ");
                 std::io::Write::flush(&mut std::io::stdout()).ok();
@@ -90,4 +92,29 @@ fn find_central_server_addr(map: &HashMap<usize, ProcesoInfo>) -> Option<SocketA
         .and_then(|info| {
             format!("{}:{}", info.ip, info.port).parse::<SocketAddr>().ok()
         })
+}
+
+pub fn extract_ids() -> (u32, u32) {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        eprintln!("Uso: cargo run --bin admin <id> <company_id>");
+        std::process::exit(1);
+    }
+
+    let id: u32 = match args[1].parse() {
+        Ok(id) => id,
+        Err(_) => {
+            eprintln!("Error: El ID '{}' no es un número válido", args[1]);
+            std::process::exit(1);
+        }
+    };
+
+    let company_id = match args[2].parse::<u32>() {
+        Ok(cid) => cid,
+        Err(_) => {
+            eprintln!("Error: El Company ID '{}' no es un número válido", args[2]);
+            std::process::exit(1);
+        }
+    };
+    (id, company_id)
 }
