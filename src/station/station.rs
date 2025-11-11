@@ -1,20 +1,29 @@
 use crate::config::ProcesoInfo;
 use crate::station::pump::Pump;
-use crate::utils::messages::{ActMsgPaymentResponse, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeSubserver, MsgPaymentRequest, StationToSubserverMsg};
+use crate::utils::messages::{
+    ActMsgPaymentResponse, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost,
+    MsgConnectionRestored, MsgFinalDecision, MsgHandshakeSubserver, MsgPaymentRequest,
+    StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse,
+};
 use actix::prelude::*;
 use bincode;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::vec;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::oneshot;
 use tokio::time::{sleep, Duration};
 use crate::utils::types::{OfflineSale, StationCardCache, SubserverClientType};
+use rand::Rng;
+
+const NUM_PUMPS: usize = 4;
 
 pub struct Station {
     id: u32,
     subserver_addr: SocketAddr,
+    listen_addr: SocketAddr,
     map: HashMap<usize, ProcesoInfo>,
     is_online: bool,
     offline_buffer: Vec<OfflineSale>,
@@ -23,13 +32,20 @@ pub struct Station {
     transaction_counter: u64,
     pending_requests: HashMap<u64, Addr<Pump>>,
     ear_tx: Option<Sender<Vec<u8>>>,
+    pump_addrs: Vec<Addr<Pump>>,
 }
 
 impl Station {
-    pub fn new(id: u32, subserver_addr: SocketAddr, map: HashMap<usize, ProcesoInfo>) -> Self {
+    pub fn new(
+        id: u32,
+        subserver_addr: SocketAddr,
+        listen_addr: SocketAddr,
+        map: HashMap<usize, ProcesoInfo>,
+    ) -> Self {
         Station {
             id,
             subserver_addr,
+            listen_addr,
             map,
             is_online: false,
             offline_buffer: vec![],
@@ -38,6 +54,7 @@ impl Station {
             transaction_counter: 0,
             pending_requests: HashMap::new(),
             ear_tx: None,
+            pump_addrs: Vec::with_capacity(NUM_PUMPS),
         }
     }
 }
@@ -48,21 +65,113 @@ impl Actor for Station {
     fn started(&mut self, ctx: &mut Self::Context) {
         println!("[Estación {}] (Cerebro): Iniciado.", self.id);
 
+        for i in 0..NUM_PUMPS {
+            let pump_addr = Pump::new(i, ctx.address().clone()).start();
+            self.pump_addrs.push(pump_addr);
+        }
+        println!("[Estación {}] (Cerebro): {} Surtidores creados.", self.id, NUM_PUMPS);
+
         let (tx, rx) = mpsc::channel(100);
         self.ear_tx = Some(tx);
-
         let self_addr = ctx.address();
         let subserver_addr = self.subserver_addr;
         let station_id = self.id;
-
         actix::spawn(async move {
             launch_station_ear(station_id, self_addr, subserver_addr, rx).await;
+        });
+
+        let station_id_clone = self.id;
+        let listen_addr = self.listen_addr;
+        let pump_addrs_clone = self.pump_addrs.clone();
+        actix::spawn(async move {
+            launch_vehicle_listener(station_id_clone, listen_addr, pump_addrs_clone).await;
         });
     }
 }
 
-/// Tarea asincrónica que representa la "Oreja" de la estación.
-/// Maneja la conexión TCP con el subservidor y despacha mensajes al cerebro.
+async fn launch_vehicle_listener(
+    station_id: u32,
+    listen_addr: SocketAddr,
+    pump_addrs: Vec<Addr<Pump>>,
+) {
+    let listener = match TcpListener::bind(listen_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[Estación {} Listener]: Error al bindear en {}: {}", station_id, listen_addr, e);
+            return;
+        }
+    };
+
+    println!("[Estación {} Listener]: Escuchando vehículos en {}", station_id, listen_addr);
+
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer_addr)) => {
+                println!("[Estación {} Listener]: Nuevo vehículo conectado desde {}", station_id, peer_addr);
+                let pumps = pump_addrs.clone();
+                actix::spawn(async move {
+                    handle_vehicle_connection(stream, pumps).await;
+                });
+            }
+            Err(e) => {
+                eprintln!("[Estación {} Listener]: Error al aceptar conexión: {}", station_id, e);
+            }
+        }
+    }
+}
+
+async fn handle_vehicle_connection(mut stream: TcpStream, pump_addrs: Vec<Addr<Pump>>) {
+    let request = match stream.read_u32().await {
+        Ok(len) if len > 0 => {
+            let mut buf = vec![0u8; len as usize];
+            if stream.read_exact(&mut buf).await.is_err() {
+                eprintln!("[VehicleConn]: Error al leer payload");
+                return;
+            }
+            match bincode::deserialize::<VehicleChargeRequest>(&buf) {
+                Ok(req) => req,
+                Err(e) => {
+                    eprintln!("[VehicleConn]: Error al deserializar request: {}", e);
+                    return;
+                }
+            }
+        }
+        _ => {
+            eprintln!("[VehicleConn]: Error al leer longitud o conexión cerrada");
+            return;
+        }
+    };
+
+    if pump_addrs.is_empty() {
+        eprintln!("[VehicleConn]: No hay surtidores configurados");
+        return;
+    }
+    let mut rng = rand::rng();
+    let pump = pump_addrs[rng.random_range(0..pump_addrs.len())].clone();
+
+    let (tx, rx) = oneshot::channel::<VehicleChargeResponse>();
+
+    pump.do_send(ActMsgProcessVehicleRequest {
+        request,
+        sender: tx,
+    });
+
+    match rx.await {
+        Ok(response) => {
+            if let Ok(payload) = bincode::serialize(&response) {
+                let len = payload.len() as u32;
+                if stream.write_u32(len).await.is_err() || stream.write_all(&payload).await.is_err() {
+                    eprintln!("[VehicleConn]: Error al enviar respuesta al vehículo");
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("[VehicleConn]: El actor Pump falló al responder: {}", e);
+        }
+    }
+}
+
+
 async fn launch_station_ear(
     station_id: u32,
     cerebro_addr: Addr<Station>,
@@ -84,7 +193,6 @@ async fn launch_station_ear(
                     client_type: SubserverClientType::Station,
                     id: station_id,
                 };
-
                 if let Ok(payload) = bincode::serialize(&handshake) {
                     let len = payload.len() as u32;
                     if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
@@ -95,43 +203,37 @@ async fn launch_station_ear(
                     println!("[Estación {} Oreja]: Error al serializar Handshake.", station_id);
                     break;
                 }
-
                 cerebro_addr.do_send(MsgConnectionRestored);
 
                 loop {
                     tokio::select! {
-                        // cerebro -> oreja -> red
                         Some(payload) = receiver.recv() => {
                             let len = payload.len() as u32;
-
-                            if writer.write_u32(len).await.is_err() {
-                                println!("[Estación {} Oreja]: Error al escribir longitud.", station_id);
-                                break;
-                            }
-
-                            if writer.write_all(&payload).await.is_err() {
-                                println!("[Estación {} Oreja]: Error al escribir payload.", station_id);
-                                break;
-                            }
+                            if writer.write_u32(len).await.is_err() { break; }
+                            if writer.write_all(&payload).await.is_err() { break; }
                         }
 
-                        // red -> oreja -> cerebro
                         res = reader.read_u32() => {
                             match res {
                                 Ok(len) => {
                                     if len == 0 { continue; }
-
                                     let mut buf = vec![0u8; len as usize];
-
                                     if let Err(e) = reader.read_exact(&mut buf).await {
                                         println!("[Estación {} Oreja]: Error al leer payload: {}.", station_id, e);
                                         break;
                                     }
-                                    //todo!: manejar otros tipos de mensajes
-                                    if let Ok(response) = bincode::deserialize(&buf) {
-                                        cerebro_addr.do_send(ActMsgPaymentResponse(response));
-                                    } else {
-                                        println!("[Estación {} Oreja]: Mensaje desconocido recibido.", station_id);
+                                    
+                                    match bincode::deserialize::<SubserverToStationMsg>(&buf) {
+                                        Ok(SubserverToStationMsg::PaymentResponse(response)) => {
+                                            cerebro_addr.do_send(ActMsgPaymentResponse(response));
+                                        }
+                                        Ok(SubserverToStationMsg::SyncAck(ack)) => {
+                                            println!("[Estación {} Oreja]: Recibido MsgSyncAck (Handler no implementado)", station_id);
+                                            todo!()
+                                        }
+                                        Err(e) => {
+                                            println!("[Estación {} Oreja]: Mensaje desconocido recibido (Error: {}).", station_id, e);
+                                        }
                                     }
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -154,7 +256,6 @@ async fn launch_station_ear(
                 );
             }
         }
-        //si caemos acá, notificamos al cerebro y reintentamos en 5s
         cerebro_addr.do_send(MsgConnectionLost);
         sleep(Duration::from_secs(5)).await;
     }
@@ -192,7 +293,9 @@ impl Handler<MsgAskForSale> for Station {
             transaction_id: t_id,
         };
 
-        match bincode::serialize(&request) {
+        let msg_to_send = StationToSubserverMsg::PaymentRequest(request);
+
+        match bincode::serialize(&msg_to_send) {
             Ok(payload) => {
                 if let Some(tx) = &self.ear_tx {
                     if let Err(e) = tx.try_send(payload) {

@@ -1,10 +1,6 @@
 use tp_grupal_arustrados::utils::utils::extract_id;
 use tp_grupal_arustrados::utils::utils::extract_config_map;
 use actix::prelude::*;
-use std::collections::HashMap;
-use std::env;
-use tp_grupal_arustrados::config;
-use tp_grupal_arustrados::config::ProcesoInfo;
 use tp_grupal_arustrados::regional_coord::coordinator::RegionalCoordinator;
 
 #[actix_rt::main]
@@ -26,7 +22,7 @@ async fn main() {
         }
     };
 
-    coordinator.start();
+    let coordinator_addr = coordinator.start();
 
     println!(
         "[Coord. {}]: Actor Cerebro (RegionalCoordinator) iniciado.",

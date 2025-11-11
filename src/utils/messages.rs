@@ -11,9 +11,31 @@ use crate::central_server::admin_connection::AdminConnection;
 use crate::central_server::subserver_connection::SubserverConnection;
 use crate::regional_coord::peer_connection::PeerConnection;
 use crate::regional_coord::station_connection::StationConnection;
-use crate::station::vehicle::Vehicle;
 use crate::utils::types::{CentralServerClientType, SubserverClientType};
 
+
+//Enviado por el Vehículo (TCP) a la Estación (Listener)
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct VehicleChargeRequest {
+    pub card_id: usize,
+    pub liters: f64,
+    pub fuel: Fuel,
+}
+
+//Enviado por Estación al Vehículo (TCP)
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct VehicleChargeResponse {
+    pub approved: bool,
+    pub reason: Option<String>,
+}
+
+//Mensaje interno para pedirle a un Pump que procese una solicitud de red.
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgProcessVehicleRequest {
+    pub request: VehicleChargeRequest,
+    pub sender: oneshot::Sender<VehicleChargeResponse>,
+}
 
 #[derive(Serialize, Deserialize)]
 pub enum AdminToCentralMsg {
@@ -221,16 +243,6 @@ pub struct ActMsgSendToCentral(pub SubserverToCentralMsg);
 #[rtype(result = "()")]
 pub struct ActMsgPeerDisconnected {
     pub peer_id: u32,
-}
-//vehicle --> surtidor
-
-#[derive(Message)]
-#[rtype(result = "()")]
-pub struct MsgClientArrived {
-    pub(crate) card_id: usize,
-    pub(crate) liters: f64,
-    pub(crate) fuel: Fuel,
-    pub vehiculo_addr: Addr<Vehicle>,
 }
 //surtidor --> vehicle
 #[derive(Message)]
