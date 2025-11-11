@@ -156,7 +156,7 @@ async fn handle_vehicle_connection(mut stream: TcpStream, pump_addrs: Vec<Addr<P
         sender: tx,
     });
 
-    match rx.await {
+    match rx.await {//espero la respuesta del pump
         Ok(response) => {
             if let Ok(payload) = bincode::serialize(&response) {
                 let len = payload.len() as u32;
@@ -179,10 +179,7 @@ async fn launch_station_ear(
     mut receiver: Receiver<Vec<u8>>,
 ) {
     loop {
-        println!(
-            "[Estación {} Oreja]: Intentando conectar a Subservidor en {}...",
-            station_id, subserver_addr
-        );
+        println!("[Estación {} Oreja]: Intentando conectar a Subservidor en {}...", station_id, subserver_addr);
 
         match TcpStream::connect(subserver_addr).await {
             Ok(stream) => {
@@ -283,13 +280,11 @@ impl Handler<MsgAskForSale> for Station {
         self.transaction_counter += 1;
 
         self.pending_requests.insert(t_id, msg.pump_addr.clone());
-
-        let spent = (msg.liters * msg.fuel.price_per_liter) as u64;
-
+        
         let request = MsgPaymentRequest {
             station_id: self.id,
             card_id: msg.card_id,
-            amount_price: spent,
+            amount_price: msg.price as u64,
             transaction_id: t_id,
         };
 

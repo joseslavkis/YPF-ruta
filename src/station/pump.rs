@@ -44,8 +44,7 @@ impl Pump {
 
             self.station_actor.do_send(MsgAskForSale {
                 card_id: next_msg.request.card_id,
-                liters: next_msg.request.liters,
-                fuel: next_msg.request.fuel,
+                price: (next_msg.request.liters * next_msg.request.fuel.price_per_liter) as f32,
                 pump_addr: ctx.address(),
             });
         } else {
@@ -82,8 +81,7 @@ impl Handler<ActMsgProcessVehicleRequest> for Pump {
 
                 self.station_actor.do_send(MsgAskForSale {
                     card_id: msg.request.card_id,
-                    liters: msg.request.liters,
-                    fuel: msg.request.fuel,
+                    price: (msg.request.liters * msg.request.fuel.price_per_liter) as f32,
                     pump_addr: ctx.address(),
                 });
             }

@@ -19,8 +19,6 @@ fn find_station_addr(
         })
 }
 
-
-
 #[actix_rt::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -31,7 +29,13 @@ async fn main() {
 
     let (station_id, card_id, liters) = extract_info(args);
 
-    let config_map = config::load_config("mapa.json").expect("No se pudo cargar mapa.json");
+    let config_map = match config::load_config("mapa.json") {
+        Ok(map) => map,
+        Err(e) => {
+            eprintln!("Error: No se pudo cargar mapa.json: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     let station_addr = match find_station_addr(&config_map, station_id) {
         Some(addr) => addr,
@@ -61,10 +65,11 @@ async fn run_vehicle_simulation(
     match TcpStream::connect(station_addr).await {
         Ok(mut stream) => {
             println!("[Vehículo Tarj. {}] Conectado.", card_id);
-
+            let fuels = vec![("Regular", 900.0),
+                             ("Premium", 1050.0), ("Diesel", 1100.0)];
             let fuel = Fuel {
-                fuel_type: "Premium".to_string(),
-                price_per_liter: 1050.0,
+                fuel_type: fuels[card_id % fuels.len()].0.parse().unwrap_or_default(),
+                price_per_liter: fuels[card_id % fuels.len()].1,
             };
             let request = VehicleChargeRequest {
                 card_id,

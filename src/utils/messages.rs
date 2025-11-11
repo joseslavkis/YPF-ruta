@@ -254,8 +254,7 @@ pub struct MsgCompletedCharged;
 #[rtype(result = "()")]
 pub struct MsgAskForSale {
     pub card_id: usize,
-    pub liters: f64,
-    pub fuel: Fuel,
+    pub price: f32,
     pub pump_addr: Addr<Pump>,
 }
 
