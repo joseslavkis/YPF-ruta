@@ -130,6 +130,22 @@ impl Actor for RegionalCoordinator {
             launch_unified_server(coord_id, self_addr, listen_addr).await;
         });
 
+        let self_id = self.id;
+        let cerebro_addr = ctx.address();
+
+        for (peer_id_usize, info) in &self.map {
+            if *peer_id_usize < self_id && info.role == "subservidor" {
+                println!("[Coord. {}] Iniciando tarea de conexión P2P para peer {}", self_id, peer_id_usize);
+
+                let peer_info_clone = info.clone();
+                let cerebro_clone = cerebro_addr.clone();
+
+                actix::spawn(async move {
+                    launch_peer_connector(self_id, cerebro_clone, peer_info_clone).await;
+                });
+            }
+        }
+
         if let Some(central_addr) = self.get_central_server_addr() {
             let (tx, rx) = mpsc::channel(100);
             self.central_conn_tx = Some(tx);
@@ -142,6 +158,63 @@ impl Actor for RegionalCoordinator {
             ));
         }
         self.schedule_bulk_timeout_check(ctx);
+    }
+}
+
+async fn launch_peer_connector(
+    coord_id: usize,
+    cerebro_addr: Addr<RegionalCoordinator>,
+    peer_info: ProcesoInfo,
+) {
+    let peer_id = peer_info.id as u32;
+    let peer_addr: SocketAddr = match format!("{}:{}", peer_info.ip, peer_info.port).parse() {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!(
+                "[Coord. {}] IP/Puerto inválido para peer {}: {}. Tarea abortada.",
+                coord_id, peer_id, e
+            );
+            return;
+        }
+    };
+
+    loop {
+        println!(
+            "[Coord. {} PeerConn to {}]: Intentando conectar a peer en {}...",
+            coord_id, peer_id, peer_addr
+        );
+
+        match TcpStream::connect(peer_addr).await {
+            Ok(mut stream) => {
+                let handshake = MsgHandshakeSubserver {
+                    client_type: SubserverClientType::PeerSubserver,
+                    id: coord_id as u32,
+                };
+                if let Ok(payload) = bincode::serialize(&handshake) {
+                    let len = payload.len() as u32;
+                    if stream.write_u32(len).await.is_err() || stream.write_all(&payload).await.is_err() || stream.flush().await.is_err() {
+                        println!("[Coord. {} PeerConn to {}]: Error enviando handshake. Reintentando...", coord_id, peer_id);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                } else {
+                    println!("[Coord. {} PeerConn to {}]: Error serializando handshake. Tarea abortada.", coord_id, peer_id);
+                    return;
+                }
+
+                println!("[Coord. {} PeerConn to {}]: Conectado y handshake enviado.", coord_id, peer_id);
+
+                let conn = PeerConnection::new(peer_id, stream, cerebro_addr.clone());
+                let addr = conn.start();
+
+                cerebro_addr.do_send(ActMsgRegisterPeer { peer_id, addr });
+                break;
+            }
+            Err(e) => {
+                println!("[Coord. {} PeerConn to {}]: Error al conectar: {}. Reintentando en 5s...", coord_id, peer_id, e);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
     }
 }
 
@@ -212,7 +285,7 @@ async fn launch_unified_server (coord_id: usize, coordinator_addr: Addr<Regional
                 println!("[Coord. {}] Nueva conexión entrante desde {}", coord_id, addr);
                 let addr_clone = coordinator_addr.clone();
                 actix::spawn(async move {
-                   handle_incoming_connection(coord_id, addr_clone, stream).await;
+                    handle_incoming_connection(coord_id, addr_clone, stream).await;
                 });
             }
             Err(e) => {
@@ -257,7 +330,7 @@ async fn handle_incoming_connection(coord_id: usize, coordinator_addr: Addr<Regi
         }
     };
     println!("[Coord. {}] Handshake {:?} recibido de subservidor ID {}", coord_id, handshake.client_type, handshake.id);
-    
+
     match handshake.client_type {
         SubserverClientType::Station => {
             let station_conn = StationConnection::new(handshake.id, stream, coordinator_addr.clone()).start();
@@ -354,7 +427,7 @@ impl Handler<ActMsgRegisterPeer> for RegionalCoordinator {
 
     fn handle(&mut self, msg: ActMsgRegisterPeer, _ctx: &mut Context<Self>) {
         println!("[Coord. {}] (Cerebro): Par subservidor registrado con ID {}", self.id, msg.peer_id);
-        self.active_peers.insert(msg.peer_id, msg.addr);
+        self.active_peers.entry(msg.peer_id).or_insert(msg.addr);
     }
 }
 
@@ -370,9 +443,29 @@ impl Handler<ActMsgStationDisconnected> for RegionalCoordinator {
 impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
     type Result = ();
 
-    fn handle(&mut self, msg: ActMsgPeerDisconnected, _ctx: &mut Context<Self>) {
+    fn handle(&mut self, msg: ActMsgPeerDisconnected, ctx: &mut Context<Self>) {
         println!("[Coord. {}] (Cerebro): Par subservidor desconectado con ID {}", self.id, msg.peer_id);
         self.active_peers.remove(&msg.peer_id);
+
+        let my_id = self.id;
+        let peer_id_usize = msg.peer_id as usize;
+
+        if peer_id_usize < my_id {
+            if let Some(peer_info) = self.map.get(&peer_id_usize) {
+                if peer_info.role == "subservidor" {
+                    println!("[Coord. {}] Relanzando tarea de conexión P2P para peer {}", my_id, msg.peer_id);
+
+                    let peer_info_clone = peer_info.clone();
+                    let cerebro_clone = ctx.address();
+
+                    actix::spawn(async move {
+                        launch_peer_connector(my_id, cerebro_clone, peer_info_clone).await;
+                    });
+                }
+            } else {
+                eprintln!("[Coord. {}] Peer {} desconectado, pero no se encontró en el mapa para reconectar.", my_id, msg.peer_id);
+            }
+        }
         //todo!: si era el lider aca se deberia enviar mensaje election.
     }
 }
