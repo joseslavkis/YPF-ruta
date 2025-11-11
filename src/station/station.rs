@@ -284,7 +284,7 @@ impl Handler<MsgAskForSale> for Station {
         let request = MsgPaymentRequest {
             station_id: self.id,
             card_id: msg.card_id,
-            amount_price: msg.price as u64,
+            amount_price: msg.amount_price,
             transaction_id: t_id,
         };
 
