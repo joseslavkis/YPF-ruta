@@ -1,3 +1,4 @@
+use tokio::task::JoinHandle;
 use std::io::Write;
 use actix::prelude::*;
 use std::collections::HashMap;
@@ -36,28 +37,35 @@ async fn main() {
   create_card <card_id> <company_id> <limit>  - Crea una nueva tarjeta para una compañía
 
   see                                   - Muestra datos de la compañía (ID {})
-  lock <card_id>                        - Bloquea una tarjeta para edición
-  set <card_id> <new_limit>             - (Requiere lock) Establece un nuevo límite
-  release <card_id>                     - Libera el lock de una tarjeta
+
+  lock_card <card_id>                   - Bloquea una tarjeta para edición
+  set_card <card_id> <new_limit>        - (Requiere lock) Establece límite de tarjeta
+  release_card <card_id>                - Libera el lock de una tarjeta
+
+  lock_company <company_id>             - Bloquea una compañía para edición
+  set_company <company_id> <new_limit>  - (Requiere lock) Establece límite global
+  release_company <company_id>          - Libera el lock de una compañía
 
   exit                                  - Cierra esta terminal
 --------------------------------
 "#, company_id);
-    //Este task lee la terminal y envía los comandos al Cerebro
+    
     let actor_addr_clone = admin_actor.clone();
-    tokio::spawn(async move {
+    let stdin_task: JoinHandle<()> = tokio::spawn(async move {
         read_stdin_loop(actor_addr_clone).await;
     });
 
     match tokio::signal::ctrl_c().await {
-        Ok(()) => (),
+        Ok(()) => {
+            println!("\n[Admin {}]: Apagando...", admin_id);
+            stdin_task.abort();
+            std::process::exit(0);
+        },
         Err(e) => {
             eprintln!("[Admin {}]: Error al esperar Ctrl+C: {}", admin_id, e);
             std::process::exit(1);
         }
-    };
-    println!("\n[Admin {}]: Apagando...", admin_id);
-    System::current().stop();
+    }
 }
 
 async fn read_stdin_loop(admin_addr: Addr<Administrator>) {

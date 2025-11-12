@@ -64,11 +64,8 @@ impl Administrator {
                 conn_tx.try_send(msg).ok();
                 false
             }
-            "lock" => {
-                if parts.len() < 2 {
-                    println!("Uso: lock <card_id>");
-                    return true;
-                }
+            "lock_card" => {
+                if parts.len() < 2 { println!("Uso: lock_card <card_id>"); return true; }
                 if let Ok(card_id) = parts[1].parse::<usize>() {
                     let msg = AdminToCentralMsg::RequestLock(MsgAdminRequestLock {
                         admin_id: self.id,
@@ -76,16 +73,10 @@ impl Administrator {
                     });
                     conn_tx.try_send(msg).ok();
                     false
-                } else {
-                    println!("Error: <card_id> debe ser un número.");
-                    true
-                }
+                } else { println!("Error: <card_id> debe ser un número."); true }
             }
-            "set" => {
-                if parts.len() < 3 {
-                    println!("Uso: set <card_id> <new_limit>");
-                    return true;
-                }
+            "set_card" => {
+                if parts.len() < 3 { println!("Uso: set_card <card_id> <new_limit>"); return true; }
                 if let (Ok(card_id), Ok(new_limit)) = (parts[1].parse::<usize>(), parts[2].parse::<u64>()) {
                     let msg = AdminToCentralMsg::UpdateLimit(MsgAdminUpdateLimit {
                         admin_id: self.id,
@@ -94,16 +85,10 @@ impl Administrator {
                     });
                     conn_tx.try_send(msg).ok();
                     false
-                } else {
-                    println!("Error: <card_id> o <new_limit> inválidos.");
-                    true
-                }
+                } else { println!("Error: <card_id> o <new_limit> inválidos."); true }
             }
-            "release" => {
-                if parts.len() < 2 {
-                    println!("Uso: release <card_id>");
-                    return true;
-                }
+            "release_card" => {
+                if parts.len() < 2 { println!("Uso: release_card <card_id>"); return true; }
                 if let Ok(card_id) = parts[1].parse::<usize>() {
                     let msg = AdminToCentralMsg::ReleaseLock(MsgAdminReleaseLock {
                         admin_id: self.id,
@@ -112,10 +97,42 @@ impl Administrator {
                     conn_tx.try_send(msg).ok();
                     self.lock_state = AdminLockState::Idle;
                     true
-                } else {
-                    println!("Error: <card_id> debe ser un número.");
+                } else { println!("Error: <card_id> debe ser un número."); true }
+            }
+            "lock_company" => {
+                if parts.len() < 2 { println!("Uso: lock_company <company_id>"); return true; }
+                if let Ok(company_id) = parts[1].parse::<usize>() {
+                    let msg = AdminToCentralMsg::RequestLock(MsgAdminRequestLock {
+                        admin_id: self.id,
+                        resource: LockedResource::Company(company_id),
+                    });
+                    conn_tx.try_send(msg).ok();
+                    false
+                } else { println!("Error: <company_id> debe ser un número."); true }
+            }
+            "set_company" => {
+                if parts.len() < 3 { println!("Uso: set_company <company_id> <new_limit>"); return true; }
+                if let (Ok(company_id), Ok(new_limit)) = (parts[1].parse::<usize>(), parts[2].parse::<u64>()) {
+                    let msg = AdminToCentralMsg::UpdateLimit(MsgAdminUpdateLimit {
+                        admin_id: self.id,
+                        resource: LockedResource::Company(company_id),
+                        new_limit,
+                    });
+                    conn_tx.try_send(msg).ok();
+                    false
+                } else { println!("Error: <company_id> o <new_limit> inválidos."); true }
+            }
+            "release_company" => {
+                if parts.len() < 2 { println!("Uso: release_company <company_id>"); return true; }
+                if let Ok(company_id) = parts[1].parse::<usize>() {
+                    let msg = AdminToCentralMsg::ReleaseLock(MsgAdminReleaseLock {
+                        admin_id: self.id,
+                        resource: LockedResource::Company(company_id),
+                    });
+                    conn_tx.try_send(msg).ok();
+                    self.lock_state = AdminLockState::Idle;
                     true
-                }
+                } else { println!("Error: <company_id> debe ser un número."); true }
             }
             "create_company" => {
                 if parts.len() < 3 {

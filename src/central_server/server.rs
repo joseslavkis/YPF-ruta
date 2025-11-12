@@ -282,50 +282,112 @@ impl Handler<ActMsgAdminRequest> for CentralServer {
 
             AdminToCentralMsg::RequestLock(req) => {
                 println!("[Central {}] Admin {} pide lock sobre {:?}", self.id, req.admin_id, req.resource);
-                if !self.locked_resources.contains_key(&req.resource) {
+
+                let resource_exists = match req.resource {
+                    LockedResource::Company(id) => self.all_companies.contains_key(&id),
+                    LockedResource::Card(id) => self.all_cards.contains_key(&id),
+                };
+
+                if !resource_exists {
+                    println!("[Central {}] Admin {} pide lock sobre {:?} que NO EXISTE.", self.id, req.admin_id, req.resource);
+                    admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::LockDenied(
+                        MsgAdminLockDenied { resource: req.resource, reason: "Recurso no existe".to_string() }
+                    )));
+                    return;
+                }
+
+                if !self.locked_resources.contains_key(&req.resource){
                     self.locked_resources.insert(req.resource.clone(), req.admin_id);
-                    if let Some(admin_conn) = self.active_admins.get(&req.admin_id) {
-                        admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::LockGranted(
-                            MsgAdminLockGranted { resource: req.resource }
-                        )));
-                    }
+                    admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::LockGranted(
+                        MsgAdminLockGranted { resource: req.resource }
+                    )));
                 } else {
-                    if let Some(admin_conn) = self.active_admins.get(&req.admin_id) {
-                        admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::LockDenied(
-                            MsgAdminLockDenied { resource: req.resource, reason: "Recurso ocupado".to_string() }
-                        )));
-                    }
+                    println!("[Central {}] Recurso {:?} ocupado. Encolando a Admin {}.", self.id, req.resource, req.admin_id);
+                    let request = LockRequest { admin_id: req.admin_id };
+                    self.lock_wait_queue.entry(req.resource.clone()).or_default().push_back(request);
+
+                    admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::LockDenied(
+                        MsgAdminLockDenied { resource: req.resource, reason: "Recurso ocupado, solicitud encolada".to_string() }
+                    )));
                 }
             }
 
             AdminToCentralMsg::UpdateLimit(req) => {
                 println!("[Central {}] Admin {} actualiza límite de {:?}", self.id, req.admin_id, req.resource);
                 let mut success = false;
+                let mut reason = None;
 
                 if self.locked_resources.get(&req.resource) == Some(&req.admin_id) {
-                    if let LockedResource::Card(card_id) = req.resource {
-                        if let Some(card_data) = self.all_cards.get_mut(&card_id) {
-                            card_data.individual_limit_price = req.new_limit;
-                            card_data.hard_limit = req.new_limit;
-                            card_data.soft_limit = (req.new_limit as f64 * 0.8) as u64;
-                            success = true;
 
-                            let update_msg = CentralToSubserverMsg::GlobalCacheUpdate(MsgGlobalCacheUpdate {
-                                card_id,
-                                data: card_data.clone().into(),
-                            });
-                            for sub_conn in self.active_subservers.values() {
-                                sub_conn.do_send(ActMsgSendToSubserver(update_msg.clone()));
+                    match req.resource {
+                        LockedResource::Card(card_id) => {
+                            if let Some(card_data) = self.all_cards.get_mut(&card_id) {
+
+                                let safe_limit = (card_data.current_spent as f64 * 1.15) as u64;
+
+                                if req.new_limit >= card_data.current_spent && req.new_limit < safe_limit {
+                                    success = false;
+                                    reason = Some(format!(
+                                        "Rechazado: El nuevo límite ({}) es menor que el gasto actual + 15% de margen ({}).",
+                                        req.new_limit, safe_limit
+                                    ));
+                                } else if req.new_limit < card_data.current_spent {
+                                    success = false;
+                                    reason = Some(format!(
+                                        "Rechazado: El nuevo límite ({}) es menor que el gasto actual ({}).",
+                                        req.new_limit, card_data.current_spent
+                                    ));
+                                } else {
+                                    card_data.individual_limit_price = req.new_limit;
+                                    card_data.hard_limit = req.new_limit;
+                                    card_data.soft_limit = (req.new_limit as f64 * 0.8) as u64;
+                                    success = true;
+
+                                    let update_msg = CentralToSubserverMsg::GlobalCacheUpdate(MsgGlobalCacheUpdate {
+                                        card_id,
+                                        data: card_data.clone().into(),
+                                    });
+                                    for sub_conn in self.active_subservers.values() {
+                                        sub_conn.do_send(ActMsgSendToSubserver(update_msg.clone()));
+                                    }
+                                }
+                            } else {
+                                reason = Some("La tarjeta ya no existe".to_string());
+                            }
+                        }
+                        LockedResource::Company(company_id) => {
+                            if let Some(company_data) = self.all_companies.get_mut(&company_id) {
+
+                                let safe_limit = (company_data.current_global_spent as f64 * 1.15) as u64;
+
+                                if req.new_limit >= company_data.current_global_spent && req.new_limit < safe_limit {
+                                    success = false;
+                                    reason = Some(format!(
+                                        "Rechazado: Límite ({}) es menor que gasto global + 15% ({}).",
+                                        req.new_limit, safe_limit
+                                    ));
+                                } else if req.new_limit < company_data.current_global_spent {
+                                    success = false;
+                                    reason = Some(format!(
+                                        "Rechazado: Límite ({}) es menor que gasto global ({}).",
+                                        req.new_limit, company_data.current_global_spent
+                                    ));
+                                } else {
+                                    company_data.global_limit_price = req.new_limit;
+                                    success = true;
+                                }
+                            } else {
+                                reason = Some("La compañía ya no existe".to_string());
                             }
                         }
                     }
+                } else {
+                    reason = Some("No posee el lock para este recurso".to_string());
                 }
 
-                if let Some(admin_conn) = self.active_admins.get(&req.admin_id) {
-                    admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::UpdateResponse(
-                        MsgAdminUpdateResponse { resource: req.resource, success, reason: None }
-                    )));
-                }
+                admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::UpdateResponse(
+                    MsgAdminUpdateResponse { resource: req.resource, success, reason }
+                )));
             }
 
             AdminToCentralMsg::ReleaseLock(req) => {
@@ -391,11 +453,19 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
 
         if let Some(card) = self.all_cards.get_mut(&msg.card_id) {
             let estimated_spent = card.current_spent + msg.amount_price;
-
+            
             if estimated_spent <= card.individual_limit_price {
                 approved = true;
                 reason = None;
                 card.current_spent += msg.amount_price;
+                if let Some(company) = self.all_companies.get_mut(&card.company_id) {
+                    company.current_global_spent += msg.amount_price;
+                } else {
+                    println!(
+                        "[Central {}] Advertencia: Tarjeta {} aprobada, pero la compañía {} no se encontró en all_companies.",
+                        self.id, msg.card_id, card.company_id
+                    );
+                }
             } else {
                 reason = Some(format!("Límite individual excedido ({} > {})", estimated_spent, card.individual_limit_price));
             }
