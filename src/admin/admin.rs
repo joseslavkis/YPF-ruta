@@ -117,6 +117,41 @@ impl Administrator {
                     true
                 }
             }
+            "create_company" => {
+                if parts.len() < 3 {
+                    println!("Uso: create_company <company_id> <global_limit>"); return true;
+                }
+                if let (Ok(company_id), Ok(global_limit)) = (parts[1].parse::<usize>(), parts[2].parse::<u64>()) {
+                    let msg = AdminToCentralMsg::CreateCompany(MsgAdminCreateCompany {
+                        admin_id: self.id,
+                        company_id,
+                        global_limit,
+                    });
+                    conn_tx.try_send(msg).ok();
+                    false
+                } else {
+                    println!("Error: <company_id> o <global_limit> inválidos."); true
+                }
+            }
+            "create_card" => {
+                if parts.len() < 4 {
+                    println!("Uso: create_card <card_id> <company_id> <individual_limit>"); return true;
+                }
+                if let (Ok(card_id), Ok(company_id), Ok(individual_limit)) =
+                    (parts[1].parse::<usize>(), parts[2].parse::<usize>(), parts[3].parse::<u64>()) {
+                    let msg = AdminToCentralMsg::CreateCard(MsgAdminCreateCard {
+                        admin_id: self.id,
+                        card_id,
+                        company_id,
+                        individual_limit,
+                    });
+                    conn_tx.try_send(msg).ok();
+                    false
+                } else {
+                    println!("Error: IDs o límite inválidos."); true
+                }
+            }
+            
             _ => {
                 println!("Comando desconocido: '{}'", command);
                 true
@@ -181,6 +216,13 @@ impl Handler<ActMsgAdminResponse> for Administrator {
                     println!("Error al actualizar límite para {:?}: {:?}", resp.resource, resp.reason);
                 }
             }
+            CentralToAdminMsg::CreateResponse(resp) => {
+                if resp.success {
+                    println!("ÉXITO: {}", resp.message);
+                } else {
+                    println!("ERROR: {}", resp.message);
+                }
+            }
         }
 
         if let Some(tx) = self.pending_cli_response.take() {
@@ -192,10 +234,9 @@ impl Handler<ActMsgAdminResponse> for Administrator {
 impl Handler<ActMsgAdminConnected> for Administrator {
     type Result = ();
     fn handle(&mut self, _msg: ActMsgAdminConnected, _ctx: &mut Context<Self>) -> Self::Result {
-        println!("\n[Admin {}] (Cerebro): Conectado al Servidor Central.", self.id);
         self.is_connected = true;
         
-        //opcional pero queda bien
+        //opcional pero queda bien todo
         //self.handle_cli_command("see".to_string());
     }
 }
@@ -227,7 +268,6 @@ async fn launch_admin_connector(
 
         match TcpStream::connect(central_addr).await {//no es busy wait por este await
             Ok(stream) => {
-                println!("[Admin {} Conn]: Conectado.", admin_id);
                 let (mut reader, mut writer) = stream.into_split();
 
                 let handshake = MsgHandshakeCentralServer {

@@ -12,8 +12,8 @@ use crate::config::ProcesoInfo;
 use crate::regional_coord::peer_connection::PeerConnection;
 use crate::regional_coord::station_connection::StationConnection;
 
-const BULK_TIMEOUT_SECS: u64 = 10000;
-const BULK_MIN_AMOUNT: u64 = 1000;
+const BULK_TIMEOUT_SECS: u64 = 10;
+const BULK_MIN_AMOUNT: u64 = 2000;
 
 pub struct RegionalCoordinator {
     id: usize,
@@ -78,6 +78,7 @@ impl RegionalCoordinator {
     }
 
     fn send_bulk_if_needed(&mut self, force: bool) {
+        println!("[Coord. {}] (Cerebro): Mi unreported spent es: {:?}", self.id, self.unreported_spent);
         if self.unreported_spent.is_empty() {
             return;
         }
@@ -525,12 +526,12 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
         println!("[Coord. {}] (Cerebro): Recibida solicitud de pago (t_id: {}) de Estación {}", 
                  self.id, req.transaction_id, msg.station_id);
 
-        if let Some(card_cache) = self.card_cache.get(&req.card_id) {
+        if let Some(card_cache) = self.card_cache.get_mut(&req.card_id) {
             let estimated_spent = card_cache.last_known_global_spent + req.amount_price;
 
             if estimated_spent < card_cache.soft_limit_price {
                 println!("[Coord. {}] (Cerebro): Aprobado localmente (Zona Segura).", self.id);
-                
+                card_cache.last_known_global_spent = estimated_spent;
                 match self.unreported_spent.get_mut(&req.card_id) {
                     Some(total) => *total += req.amount_price,
                     None => { self.unreported_spent.insert(req.card_id, req.amount_price); }
@@ -549,6 +550,8 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
                         SubserverToStationMsg::PaymentResponse(response)
                     ));
                 }
+                
+                self.send_bulk_if_needed(false);
                 return;
             }
         }
@@ -620,7 +623,8 @@ impl Handler<ActMsgBulkTimeout> for RegionalCoordinator {
     type Result = ();
 
     fn handle(&mut self, _msg: ActMsgBulkTimeout, _ctx: &mut Context<Self>) -> Self::Result {
-        todo!()
+        println!("[Coord. {}] (Cerebro): Verificando envío de bulks por timeout.", self.id);
+        self.send_bulk_if_needed(true);
     }
 }
 

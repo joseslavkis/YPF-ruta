@@ -30,8 +30,19 @@ async fn main() {
     let admin_actor = Administrator::new(admin_id, central_addr, company_id as usize).start();
 
     println!("[Admin {}]: Actor Cerebro (Administrator) iniciado.", admin_id);
-    println!("--- Comandos disponibles (ACA VAMOS A IMPRIMIR LOS COMANDOS DISPONIBLES) ---");
-    
+    println!(r#"
+--- Comandos disponibles ---
+  create_company <company_id> <global_limit>  - Crea una nueva compañía
+  create_card <card_id> <company_id> <limit>  - Crea una nueva tarjeta para una compañía
+
+  see                                   - Muestra datos de la compañía (ID {})
+  lock <card_id>                        - Bloquea una tarjeta para edición
+  set <card_id> <new_limit>             - (Requiere lock) Establece un nuevo límite
+  release <card_id>                     - Libera el lock de una tarjeta
+
+  exit                                  - Cierra esta terminal
+--------------------------------
+"#, company_id);
     //Este task lee la terminal y envía los comandos al Cerebro
     let actor_addr_clone = admin_actor.clone();
     tokio::spawn(async move {

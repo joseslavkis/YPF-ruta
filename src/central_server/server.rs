@@ -40,40 +40,14 @@ impl Actor for CentralServer {
 impl CentralServer {
 
     pub fn new(id: usize, map: HashMap<usize, ProcesoInfo>) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut all_companies = HashMap::new();
-        let mut all_cards = HashMap::new();
-        let company_1_cards: HashSet<usize> = [100, 101].iter().cloned().collect();
-        all_companies.insert(1, CentralCompanyData {
-            global_limit_price: 500000,
-            current_global_spent: 0,
-            cards_in_company: company_1_cards,
-        });
-
-        // Creamos la Tarjeta 100 para la Compañía 1
-        all_cards.insert(100, CentralCardData {
-            company_id: 1,
-            individual_limit_price: 10000,
-            current_spent: 0,
-            soft_limit: 8000,  // Límite blando
-            hard_limit: 10000, // Límite duro
-        });
-
-        // Creamos la Tarjeta 101 para la Compañía 1
-        all_cards.insert(101, CentralCardData {
-            company_id: 1,
-            individual_limit_price: 5000,
-            current_spent: 0,
-            soft_limit: 4000,
-            hard_limit: 5000,
-        });
 
         println!("[Central {}] (Cerebro): Base de datos simulada cargada.", id);
         
         Ok(Self {
             id,
             map,
-            all_companies,
-            all_cards,
+            all_companies: HashMap::new(),
+            all_cards: HashMap::new(),
             active_subservers: HashMap::new(),
             active_admins: HashMap::new(),
             locked_resources: HashMap::new(),
@@ -202,10 +176,108 @@ impl Handler<ActMsgAdminRequest> for CentralServer {
     type Result = ();
 
     fn handle(&mut self, msg: ActMsgAdminRequest, _ctx: &mut Context<Self>) -> Self::Result {
+        let admin_conn = match msg.0 {
+            AdminToCentralMsg::RequestData(ref req) => self.active_admins.get(&req.admin_id),
+            AdminToCentralMsg::RequestLock(ref req) => self.active_admins.get(&req.admin_id),
+            AdminToCentralMsg::UpdateLimit(ref req) => self.active_admins.get(&req.admin_id),
+            AdminToCentralMsg::ReleaseLock(ref req) => self.active_admins.get(&req.admin_id),
+            AdminToCentralMsg::CreateCompany(ref req) => self.active_admins.get(&req.admin_id),
+            AdminToCentralMsg::CreateCard(ref req) => self.active_admins.get(&req.admin_id),
+        };
+
+        let Some(admin_conn) = admin_conn else {
+            println!("[Central {}] Advertencia: Mensaje de admin {} no registrado, ignorando.", self.id, match msg.0 {
+                AdminToCentralMsg::RequestData(req) => req.admin_id,
+                AdminToCentralMsg::RequestLock(req) => req.admin_id,
+                AdminToCentralMsg::UpdateLimit(req) => req.admin_id,
+                AdminToCentralMsg::ReleaseLock(req) => req.admin_id,
+                AdminToCentralMsg::CreateCompany(req) => req.admin_id,
+                AdminToCentralMsg::CreateCard(req) => req.admin_id,
+            });
+            return;
+        };
+
         match msg.0 {
+            AdminToCentralMsg::CreateCompany(req) => {
+                println!("[Central {}] Admin {} pide crear compañía {}", self.id, req.admin_id, req.company_id);
+                let message;
+                if self.all_companies.contains_key(&req.company_id) {
+                    message = format!("Error: Compañía {} ya existe.", req.company_id);
+                } else {
+                    let new_company = CentralCompanyData {
+                        global_limit_price: req.global_limit,
+                        current_global_spent: 0,
+                        cards_in_company: HashSet::new(),
+                    };
+                    self.all_companies.insert(req.company_id, new_company);
+                    message = format!("Compañía {} creada con límite {}.", req.company_id, req.global_limit);
+                    println!("[Central {}] {}", self.id, message);
+                }
+
+                admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::CreateResponse(
+                    MsgAdminCreateResponse { success: !message.starts_with("Error"), message }
+                )));
+            }
+
+            AdminToCentralMsg::CreateCard(req) => {
+                println!("[Central {}] Admin {} pide crear tarjeta {}", self.id, req.admin_id, req.card_id);
+                let message;
+
+                if self.all_cards.contains_key(&req.card_id) {
+                    message = format!("Error: Tarjeta {} ya existe.", req.card_id);
+                } else if !self.all_companies.contains_key(&req.company_id) {
+                    message = format!("Error: Compañía {} no existe. Debe crearla primero.", req.company_id);
+                } else {
+                    let hard_limit = req.individual_limit;
+                    let soft_limit = (hard_limit as f64 * 0.8) as u64;
+
+                    let new_card = CentralCardData {
+                        company_id: req.company_id,
+                        individual_limit_price: req.individual_limit,
+                        current_spent: 0,
+                        soft_limit,
+                        hard_limit,
+                    };
+
+                    self.all_cards.insert(req.card_id, new_card.clone());
+                    if let Some(company) = self.all_companies.get_mut(&req.company_id) {
+                        company.cards_in_company.insert(req.card_id);
+                    }
+
+                    message = format!("Tarjeta {} creada para Compañía {}.", req.card_id, req.company_id);
+                    println!("[Central {}] {}", self.id, message);
+
+                    let update_msg = CentralToSubserverMsg::GlobalCacheUpdate(MsgGlobalCacheUpdate {
+                        card_id: req.card_id,
+                        data: new_card.into(),
+                    });
+                    for sub_conn in self.active_subservers.values() {
+                        sub_conn.do_send(ActMsgSendToSubserver(update_msg.clone()));
+                    }
+                }
+
+                admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::CreateResponse(
+                    MsgAdminCreateResponse { success: !message.starts_with("Error"), message }
+                )));
+            }
+
             AdminToCentralMsg::RequestData(req) => {
                 println!("[Central {}] Admin {} pide datos de compañía {}", self.id, req.admin_id, req.company_id);
-                todo!()
+                let (company_data, cards_data) =
+                    if let Some(company) = self.all_companies.get(&req.company_id) {
+                        let cards: HashMap<usize, CentralCardData> = company.cards_in_company.iter()
+                            .filter_map(|card_id| self.all_cards.get(card_id).map(|card| (*card_id, card.clone())))
+                            .collect();
+                        (Some(company.clone()), cards)
+                    } else {
+                        (None, HashMap::new())
+                    };
+
+                if let Some(company) = company_data {
+                    admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::DataResponse(
+                        MsgAdminDataResponse { company_data: company, cards_data }
+                    )));
+                }
             }
 
             AdminToCentralMsg::RequestLock(req) => {
@@ -260,7 +332,19 @@ impl Handler<ActMsgAdminRequest> for CentralServer {
                 println!("[Central {}] Admin {} libera lock sobre {:?}", self.id, req.admin_id, req.resource);
                 if self.locked_resources.get(&req.resource) == Some(&req.admin_id) {
                     self.locked_resources.remove(&req.resource);
-                    todo!()
+
+                    if let Some(queue) = self.lock_wait_queue.get_mut(&req.resource) {
+                        if let Some(next_in_line) = queue.pop_front() {
+                            let next_admin_id = next_in_line.admin_id;
+                            self.locked_resources.insert(req.resource.clone(), next_admin_id);
+
+                            if let Some(next_admin_conn) = self.active_admins.get(&next_admin_id) {
+                                next_admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::LockGranted(
+                                    MsgAdminLockGranted { resource: req.resource }
+                                )));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -305,12 +389,13 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
         let mut reason = Some("Tarjeta no encontrada".to_string());
         let mut cache_data: Option<FullCardData> = None;
 
-        if let Some(card) = self.all_cards.get(&msg.card_id) {
+        if let Some(card) = self.all_cards.get_mut(&msg.card_id) {
             let estimated_spent = card.current_spent + msg.amount_price;
 
             if estimated_spent <= card.individual_limit_price {
                 approved = true;
                 reason = None;
+                card.current_spent += msg.amount_price;
             } else {
                 reason = Some(format!("Límite individual excedido ({} > {})", estimated_spent, card.individual_limit_price));
             }
