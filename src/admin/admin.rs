@@ -40,28 +40,82 @@ impl Administrator {
 
     fn handle_cli_command(&mut self, command: String) -> bool {
         let parts: Vec<&str> = command.split_whitespace().collect();
-        if parts.is_empty() {
-            return true;
-        }
+        if parts.is_empty() { return true; }
 
         if !self.is_connected {
             println!("\n[Admin {}] Error: No conectado al Servidor Central.", self.id);
             return true;
         }
 
-        //el false es para esperar la respuesta del server central
+        let conn_tx = match &self.conn_tx {
+            Some(tx) => tx,
+            None => {
+                println!("\n[Admin {}] Error: Canal de conexión no disponible.", self.id);
+                return true;
+            }
+        };
+
         match parts[0] {
             "see" => {
+                let msg = AdminToCentralMsg::RequestData(MsgAdminRequestData {
+                    admin_id: self.id,
+                    company_id: self.company_id,
+                });
+                conn_tx.try_send(msg).ok();
                 false
             }
             "lock" => {
-                false
+                if parts.len() < 2 {
+                    println!("Uso: lock <card_id>");
+                    return true;
+                }
+                if let Ok(card_id) = parts[1].parse::<usize>() {
+                    let msg = AdminToCentralMsg::RequestLock(MsgAdminRequestLock {
+                        admin_id: self.id,
+                        resource: LockedResource::Card(card_id),
+                    });
+                    conn_tx.try_send(msg).ok();
+                    false
+                } else {
+                    println!("Error: <card_id> debe ser un número.");
+                    true
+                }
             }
             "set" => {
-                false
+                if parts.len() < 3 {
+                    println!("Uso: set <card_id> <new_limit>");
+                    return true;
+                }
+                if let (Ok(card_id), Ok(new_limit)) = (parts[1].parse::<usize>(), parts[2].parse::<u64>()) {
+                    let msg = AdminToCentralMsg::UpdateLimit(MsgAdminUpdateLimit {
+                        admin_id: self.id,
+                        resource: LockedResource::Card(card_id),
+                        new_limit,
+                    });
+                    conn_tx.try_send(msg).ok();
+                    false
+                } else {
+                    println!("Error: <card_id> o <new_limit> inválidos.");
+                    true
+                }
             }
             "release" => {
-                false
+                if parts.len() < 2 {
+                    println!("Uso: release <card_id>");
+                    return true;
+                }
+                if let Ok(card_id) = parts[1].parse::<usize>() {
+                    let msg = AdminToCentralMsg::ReleaseLock(MsgAdminReleaseLock {
+                        admin_id: self.id,
+                        resource: LockedResource::Card(card_id),
+                    });
+                    conn_tx.try_send(msg).ok();
+                    self.lock_state = AdminLockState::Idle;
+                    true
+                } else {
+                    println!("Error: <card_id> debe ser un número.");
+                    true
+                }
             }
             _ => {
                 println!("Comando desconocido: '{}'", command);
@@ -110,19 +164,24 @@ impl Handler<ActMsgAdminResponse> for Administrator {
 
         match msg.0 {
             CentralToAdminMsg::DataResponse(data) => {
-                todo!()
+                println!("Datos de Compañía {}:\n{:#?}", self.company_id, data);
             }
             CentralToAdminMsg::LockGranted(lock) => {
-                todo!()
+                println!("Lock OBTENIDO para: {:?}", lock.resource);
+                self.lock_state = AdminLockState::HasLock(lock.resource);
             }
             CentralToAdminMsg::LockDenied(lock) => {
-                todo!()
+                println!("Lock DENEGADO para: {:?}. Motivo: {}", lock.resource, lock.reason);
+                self.lock_state = AdminLockState::Idle;
             }
             CentralToAdminMsg::UpdateResponse(resp) => {
-                todo!()
+                if resp.success {
+                    println!("Límite actualizado EXITOSAMENTE para {:?}", resp.resource);
+                } else {
+                    println!("Error al actualizar límite para {:?}: {:?}", resp.resource, resp.reason);
+                }
             }
         }
-        //despues de imprimir la info requerida, avisa al bucle de stdin que ya puede seguir
 
         if let Some(tx) = self.pending_cli_response.take() {
             let _ = tx.send(());
@@ -137,7 +196,7 @@ impl Handler<ActMsgAdminConnected> for Administrator {
         self.is_connected = true;
         
         //opcional pero queda bien
-        self.handle_cli_command("see".to_string());
+        //self.handle_cli_command("see".to_string());
     }
 }
 

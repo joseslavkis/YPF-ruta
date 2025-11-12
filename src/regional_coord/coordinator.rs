@@ -1,4 +1,4 @@
-use crate::utils::messages::{ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer, ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest, CentralToSubserverMsg, MsgHandshakeCentralServer, MsgHandshakeSubserver, MsgPaymentRequest, MsgReportBulk, PeerToPeerMsg, SubserverToCentralMsg};
+use crate::utils::messages::{ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer, ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation, ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest, CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeSubserver, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, SubserverToCentralMsg, SubserverToStationMsg};
 use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType};
 use actix::prelude::*;
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ use crate::config::ProcesoInfo;
 use crate::regional_coord::peer_connection::PeerConnection;
 use crate::regional_coord::station_connection::StationConnection;
 
-const BULK_TIMEOUT_SECS: u64 = 10;
+const BULK_TIMEOUT_SECS: u64 = 10000;
 const BULK_MIN_AMOUNT: u64 = 1000;
 
 pub struct RegionalCoordinator {
@@ -224,7 +224,7 @@ async fn launch_central_connector(
     coord_id: usize,
     cerebro_addr: Addr<RegionalCoordinator>,
     central_addr: SocketAddr,
-    mut receiver: Receiver<SubserverToCentralMsg>,
+    mut receiver: Receiver<SubserverToCentralMsg>, // <-- Este receiver ahora solo es para mensajes POST-handshake
 ) {
     loop {
         println!(
@@ -235,18 +235,46 @@ async fn launch_central_connector(
         match TcpStream::connect(central_addr).await {
             Ok(stream) => {
                 println!("[Coord. {} CentralConn]: Conectado.", coord_id);
-                cerebro_addr.do_send(ActMsgCentralConnected);
                 let (mut reader, mut writer) = stream.into_split();
 
+                // --- INICIO DE CORRECCIÓN ---
+                // 1. Construir el handshake (el STRUCT, no el enum)
+                let handshake = MsgHandshakeCentralServer {
+                    client_type: CentralServerClientType::RegionalCoordinator,
+                    id: coord_id as u32,
+                };
+
+                // 2. Serializar y enviar el handshake ANTES del bucle
+                if let Ok(payload) = bincode::serialize(&handshake) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() || writer.flush().await.is_err() {
+                        println!("[Coord. {} CentralConn]: Error al enviar Handshake.", coord_id);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue; // Reintentar conexión
+                    }
+                } else {
+                    println!("[Coord. {} CentralConn]: Error al serializar Handshake.", coord_id);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue; // Reintentar conexión
+                }
+                // --- FIN DE CORRECCIÓN ---
+
+
+                cerebro_addr.do_send(ActMsgCentralConnected); // Notificar al cerebro
+
+                // 3. Iniciar el bucle para mensajes POST-handshake
                 loop {
                     tokio::select! {
-                        //parte de escritura (osea de cerebro --> oreja --> central)
                         Some(msg_to_send) = receiver.recv() => {
+                            // (No enviar Handshake aquí)
+                            if let SubserverToCentralMsg::Handshake(_) = msg_to_send {
+                                // Ignorar si el handler de ActMsgCentralConnected lo envía por error
+                                continue; 
+                            }
                             if !handle_outgoing(coord_id, &mut writer, msg_to_send).await {
                                 break;
                             }
                         }
-                        //parte de lectura (osea de central --> oreja --> cerebro)
                         res = async { handle_incoming(coord_id, &mut reader, &cerebro_addr).await } => {
                             if !res {
                                 break;
@@ -493,9 +521,93 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
     type Result = ();
 
     fn handle(&mut self, msg: ActMsgStationPaymentRequest, _ctx: &mut Context<Self>) -> Self::Result {
-        todo!()
+        let req = msg.request;
+        println!("[Coord. {}] (Cerebro): Recibida solicitud de pago (t_id: {}) de Estación {}", 
+                 self.id, req.transaction_id, msg.station_id);
+
+        if let Some(card_cache) = self.card_cache.get(&req.card_id) {
+            let estimated_spent = card_cache.last_known_global_spent + req.amount_price;
+
+            if estimated_spent < card_cache.soft_limit_price {
+                println!("[Coord. {}] (Cerebro): Aprobado localmente (Zona Segura).", self.id);
+                
+                match self.unreported_spent.get_mut(&req.card_id) {
+                    Some(total) => *total += req.amount_price,
+                    None => { self.unreported_spent.insert(req.card_id, req.amount_price); }
+                }
+                
+                let response = MsgPaymentResponse {
+                    transaction_id: req.transaction_id,
+                    card_id: req.card_id,
+                    approved: true,
+                    reason: Some("Aprobado localmente".to_string()),
+                    cache_data: None,
+                };
+
+                if let Some(station_conn) = self.active_stations.get(&msg.station_id) {
+                    station_conn.do_send(ActMsgSendToStation(
+                        SubserverToStationMsg::PaymentResponse(response)
+                    ));
+                }
+                return;
+            }
+        }
+
+        println!("[Coord. {}] (Cerebro): Zona de Riesgo/Caché vacía. Consultando al Central...", self.id);
+
+        self.pending_risk_checks.insert((msg.station_id, req.transaction_id), req.clone());
+
+        let query = MsgBalanceCheckQuery {
+            subserver_id: self.id as u32,
+            card_id: req.card_id,
+            transaction_id: req.transaction_id,
+            station_id: msg.station_id,
+            amount_price: req.amount_price,
+        };
+
+        if let Some(central_tx) = &self.central_conn_tx {
+            central_tx.try_send(SubserverToCentralMsg::BalanceCheckQuery(query)).ok();
+        }
     }
 }
+
+impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
+    type Result = ();
+
+    fn handle(&mut self, msg: ActMsgCentralMessage, _ctx: &mut Context<Self>) {
+        match msg.0 {
+            CentralToSubserverMsg::BalanceCheckResponse(resp) => {
+                println!("[Coord. {}] (Cerebro): Recibida BalanceCheckResponse (t_id: {}).", self.id, resp.transaction_id);
+
+                if let Some(cache_data) = &resp.updated_cache_data {
+                    self.card_cache.insert(resp.card_id, cache_data.clone());
+                }
+
+                if let Some(station_conn) = self.active_stations.get(&resp.station_id) {
+                    self.pending_risk_checks.remove(&(resp.station_id, resp.transaction_id));
+
+                    let station_response = MsgPaymentResponse {
+                        transaction_id: resp.transaction_id,
+                        card_id: resp.card_id,
+                        approved: resp.approved,
+                        reason: resp.reason,
+                        cache_data: resp.updated_cache_data.map(|fd| fd.into()),
+                    };
+
+                    station_conn.do_send(ActMsgSendToStation(
+                        SubserverToStationMsg::PaymentResponse(station_response)
+                    ));
+                }
+            }
+
+            CentralToSubserverMsg::GlobalCacheUpdate(update) => {
+                println!("[Coord. {}] (Cerebro): Recibida GlobalCacheUpdate para tarjeta {}.", self.id, update.card_id);
+                self.card_cache.insert(update.card_id, update.data);
+            }
+        }
+    }
+}
+
 impl Handler<ActMsgStationOfflineSale> for RegionalCoordinator {
     type Result = ();
 
@@ -532,33 +644,6 @@ impl Handler<ActMsgCentralConnected> for RegionalCoordinator {
 
     fn handle(&mut self, _msg: ActMsgCentralConnected, _ctx: &mut Context<Self>) -> Self::Result {
         println!("[Coord. {}] (Cerebro): Conectado al Servidor Central.", self.id);
-
-        if let Some(tx) = &self.central_conn_tx {
-            let handshake = SubserverToCentralMsg::Handshake(MsgHandshakeCentralServer {
-                client_type: CentralServerClientType::RegionalCoordinator,
-                id: self.id as u32,
-            });
-            if tx.try_send(handshake).is_err() {
-                println!("[Coord. {}] (Cerebro): Error al enviar Handshake a Central (canal lleno).", self.id);
-            }
-        }
-    }
-}
-
-impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
-    type Result = ();
-
-    fn handle(&mut self, msg: ActMsgCentralMessage, _ctx: &mut Context<Self>) {
-        match msg.0 {
-            CentralToSubserverMsg::BalanceCheckResponse(resp) => {
-                println!("[Coord. {}] (Cerebro): Recibida BalanceCheckResponse.", self.id);
-                // todo: procesar respuesta de zona de riesgo
-            }
-            CentralToSubserverMsg::GlobalCacheUpdate(update) => {
-                println!("[Coord. {}] (Cerebro): Recibida GlobalCacheUpdate para tarjeta {}.", self.id, update.card_id);
-                self.card_cache.insert(update.card_id, update.data);
-            }
-        }
     }
 }
 

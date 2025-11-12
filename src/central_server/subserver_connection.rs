@@ -91,6 +91,7 @@ async fn subserver_read_loop(
             }
         }
     }
+    central_addr.do_send(ActMsgSubserverDisconnected { subserver_id: subserver_id as u32 });
 }
 
 //recibe órdenes del Cerebro y las escribe en el socket.

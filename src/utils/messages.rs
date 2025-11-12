@@ -427,6 +427,7 @@ pub struct ActMsgBulkTimeout;
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct MsgBalanceCheckQuery {
+    pub subserver_id: u32,
     pub card_id: usize,
     pub transaction_id: u64,
     pub station_id: u32,

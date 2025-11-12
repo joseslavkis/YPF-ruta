@@ -8,7 +8,7 @@ async fn main() {
     let coord_id = extract_id("regional_coord".to_string());
 
     println!("[Coord. {}]: Iniciando...", coord_id);
-
+    
     let config_map = extract_config_map();
 
     let coordinator = match RegionalCoordinator::new(coord_id as usize, config_map) {
