@@ -273,9 +273,28 @@ impl Handler<ActMsgAdminRequest> for CentralServer {
                         (None, HashMap::new())
                     };
 
+                let mut warning = None;
+                let company_resource = LockedResource::Company(req.company_id);
+
+                if let Some(owner_id) = self.locked_resources.get(&company_resource) {
+                    warning = Some(format!("ADVERTENCIA: La compañía está siendo modificada por Admin {}", owner_id));
+                } else {
+                    for card_id in cards_data.keys() {
+                        let card_resource = LockedResource::Card(*card_id);
+                        if let Some(owner_id) = self.locked_resources.get(&card_resource) {
+                            warning = Some(format!("ADVERTENCIA: Tarjeta {} está siendo modificada por Admin {}", card_id, owner_id));
+                            break;
+                        }
+                    }
+                }
+
                 if let Some(company) = company_data {
                     admin_conn.do_send(ActMsgSendToAdmin(CentralToAdminMsg::DataResponse(
-                        MsgAdminDataResponse { company_data: company, cards_data }
+                        MsgAdminDataResponse {
+                            company_data: company,
+                            cards_data,
+                            warning
+                        }
                     )));
                 }
             }

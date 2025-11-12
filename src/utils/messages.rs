@@ -499,6 +499,7 @@ pub struct MsgGlobalCacheUpdate {
 pub struct MsgAdminDataResponse {
     pub company_data: CentralCompanyData,
     pub cards_data: HashMap<usize, CentralCardData>,
+    pub warning: Option<String>,
 }
 
 //Administrador -> Servidor Central (TCP)
