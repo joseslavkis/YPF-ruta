@@ -226,17 +226,27 @@ impl Handler<MsgReportBulk> for CentralServer {
     type Result = ();
 
     fn handle(&mut self, msg: MsgReportBulk, _ctx: &mut Context<Self>) -> Self::Result {
-        let mut company_id: usize = 0;
-
-        msg.bulks.into_iter().for_each(|(card_id, delta)| {
-            self.all_cards.entry(card_id).and_modify(|card_data| {
-                card_data.current_spent += delta;
-                company_id = card_data.company_id;
-            });
-            self.all_companies.entry(company_id).and_modify(|company_data| {
-                company_data.current_global_spent += delta;
-            });
-        });
+        for (card_id, charge_amount) in msg.bulks {
+            if let Some(card_data) = self.all_cards.get_mut(&card_id) {
+                card_data.current_spent += charge_amount;
+                
+                let company_id = card_data.company_id;
+                
+                if let Some(company_data) = self.all_companies.get_mut(&company_id) {
+                    company_data.current_global_spent += charge_amount;
+                } else {
+                    println!(
+                        "[Central {}] Advertencia: Tarjeta {} (Compañía {}) actualizada, pero la compañía no se encontró en all_companies.",
+                        self.id, card_id, company_id
+                    );
+                }
+            } else {
+                println!(
+                    "[Central {}] Advertencia: Se recibió un reporte Bulk para card_id {} desconocida (ignorado).",
+                    self.id, card_id
+                );
+            }
+        }
     }
 }
 
@@ -256,45 +266,5 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
             // Manejar caso de tarjeta no encontrada
             println!("[Central] Card {} not found", msg.card_id);
         }
-    }
-}
-
-impl Handler<MsgCoordinator> for CentralServer {
-    type Result = ();
-
-    fn handle(&mut self, msg: MsgCoordinator, _ctx: &mut Context<Self>) -> Self::Result {
-        // Implementar
-    }
-}
-
-impl Handler<MsgAdminRequestData> for CentralServer {
-    type Result = ();
-
-    fn handle(&mut self, msg: MsgAdminRequestData, _ctx: &mut Context<Self>) -> Self::Result {
-        // Implementar
-    }
-}
-
-impl Handler<MsgAdminRequestLock> for CentralServer {
-    type Result = ();
-
-    fn handle(&mut self, msg: MsgAdminRequestLock, _ctx: &mut Context<Self>) -> Self::Result {
-        // Implementar
-    }
-}
-
-impl Handler<MsgAdminUpdateLimit> for CentralServer {
-    type Result = ();
-
-    fn handle(&mut self, msg: MsgAdminUpdateLimit, _ctx: &mut Context<Self>) -> Self::Result {
-        // Implementar
-    }
-}
-
-impl Handler<MsgAdminReleaseLock> for CentralServer {
-    type Result = ();
-
-    fn handle(&mut self, msg: MsgAdminReleaseLock, _ctx: &mut Context<Self>) -> Self::Result {
-        // Implementar
     }
 }

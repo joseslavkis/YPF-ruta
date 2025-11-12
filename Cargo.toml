@@ -35,5 +35,9 @@ name = "regional_coord"
 path = "src/bin/regional_coord.rs"
 
 [[bin]]
+name = "vehicle_simulator"
+path = "src/bin/vehicle_simulator.rs"
+
+[[bin]]
 name = "central_server"
 path = "src/bin/central_server.rs"

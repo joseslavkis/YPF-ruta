@@ -1,20 +1,24 @@
 use crate::station::station::Station;
-use crate::utils::messages::{MsgAskForSale, MsgClientArrived, MsgCompletedCharged, MsgFinalDecision};
+use crate::utils::messages::{
+    ActMsgProcessVehicleRequest, MsgAskForSale, MsgFinalDecision, VehicleChargeResponse,
+};
 use actix::prelude::*;
 use std::collections::VecDeque;
-use crate::station::vehicle::Vehicle;
+use tokio::sync::oneshot;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum SurtidorState {
     Idle,
-    Busy { current_vehicle: Addr<Vehicle> },
+    Busy {
+        sender: oneshot::Sender<VehicleChargeResponse>,
+    },
 }
 
 pub struct Pump {
     id: usize,
     station_actor: Addr<Station>,
     state: SurtidorState,
-    waiting_queue: VecDeque<MsgClientArrived>,
+    waiting_queue: VecDeque<ActMsgProcessVehicleRequest>,
 }
 
 impl Pump {
@@ -31,17 +35,16 @@ impl Pump {
         if let Some(next_msg) = self.waiting_queue.pop_front() {
             println!(
                 "[Surtidor {}]: Atendiendo al siguiente vehículo en cola (Card: {})...",
-                self.id, next_msg.card_id
+                self.id, next_msg.request.card_id
             );
 
             self.state = SurtidorState::Busy {
-                current_vehicle: next_msg.vehiculo_addr.clone(),
+                sender: next_msg.sender,
             };
 
             self.station_actor.do_send(MsgAskForSale {
-                card_id: next_msg.card_id,
-                liters: next_msg.liters,
-                fuel: next_msg.fuel,
+                card_id: next_msg.request.card_id,
+                amount_price: (next_msg.request.liters * next_msg.request.fuel.price_per_liter) as u64,
                 pump_addr: ctx.address(),
             });
         } else {
@@ -59,13 +62,13 @@ impl Actor for Pump {
     }
 }
 
-impl Handler<MsgClientArrived> for Pump {
+impl Handler<ActMsgProcessVehicleRequest> for Pump {
     type Result = ();
 
-    fn handle(&mut self, msg: MsgClientArrived, ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(&mut self, msg: ActMsgProcessVehicleRequest, ctx: &mut Context<Self>) -> Self::Result {
         println!(
-            "[Surtidor {}]: Vehículo con tarjeta {} solicita {} litros de {}",
-            self.id, msg.card_id, msg.liters, msg.fuel.fuel_type
+            "[Surtidor {}]: Vehículo (TCP) con tarjeta {} solicita {} litros de {}",
+            self.id, msg.request.card_id, msg.request.liters, msg.request.fuel.fuel_type
         );
 
         match &self.state {
@@ -73,20 +76,19 @@ impl Handler<MsgClientArrived> for Pump {
                 println!("[Surtidor {}]: Libre. Atendiendo...", self.id);
 
                 self.state = SurtidorState::Busy {
-                    current_vehicle: msg.vehiculo_addr.clone(),
+                    sender: msg.sender,
                 };
 
                 self.station_actor.do_send(MsgAskForSale {
-                    card_id: msg.card_id,
-                    liters: msg.liters,
-                    fuel: msg.fuel,
+                    card_id: msg.request.card_id,
+                    amount_price: (msg.request.liters * msg.request.fuel.price_per_liter) as u64,
                     pump_addr: ctx.address(),
                 });
             }
             SurtidorState::Busy { .. } => {
                 println!(
-                    "[Surtidor {}]: Ocupado. Encolando vehículo con tarjeta {}...",
-                    self.id, msg.card_id
+                    "[Surtidor {}]: Ocupado. Encolando vehículo (TCP) con tarjeta {}...",
+                    self.id, msg.request.card_id
                 );
                 self.waiting_queue.push_back(msg);
             }
@@ -98,27 +100,33 @@ impl Handler<MsgFinalDecision> for Pump {
     type Result = ();
 
     fn handle(&mut self, msg: MsgFinalDecision, ctx: &mut Context<Self>) -> Self::Result {
-        if let SurtidorState::Busy { current_vehicle } = &self.state {
-            if msg.approved {
-                println!(
-                    "[Surtidor {}]: Venta APROBADA. Procediendo con la carga...",
-                    self.id
-                );
-            } else {
-                println!(
-                    "[Surtidor {}]: Venta RECHAZADA. Motivo: {:?}",
-                    self.id, msg.reason
-                );
+        let (sender, response) = match std::mem::replace(&mut self.state, SurtidorState::Idle) {
+            SurtidorState::Busy { sender } => {
+                let response = VehicleChargeResponse {
+                    approved: msg.approved,
+                    reason: msg.reason,
+                };
+
+                if response.approved {
+                    println!("[Surtidor {}]: Venta APROBADA. Respondiendo a tarea de red...", self.id);
+                } else {
+                    println!("[Surtidor {}]: Venta RECHAZADA. Respondiendo a tarea de red...", self.id);
+                }
+
+                (Some(sender), Some(response))
             }
+            SurtidorState::Idle => {
+                println!("[Surtidor {}]: Recibida MsgFinalDecision en estado Idle (ignorando).", self.id);
+                (None, None)
+            }
+        };
 
-            current_vehicle.do_send(MsgCompletedCharged);
-
-            self.process_next_in_queue(ctx);
-        } else {
-            println!(
-                "[Surtidor {}]: Recibida MsgFinalDecision en estado Idle (ignorando).",
-                self.id
-            );
+        if let (Some(sender), Some(response)) = (sender, response) {
+            if let Err(_) = sender.send(response) {
+                println!("[Surtidor {}]: Error: Tarea de red (Vehículo) dejó de esperar la respuesta.", self.id);
+            }
         }
+
+        self.process_next_in_queue(ctx);
     }
 }
