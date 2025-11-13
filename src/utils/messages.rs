@@ -14,6 +14,30 @@ use crate::regional_coord::station_connection::StationConnection;
 use crate::utils::types::{CentralServerClientType, SubserverClientType};
 
 
+
+#[derive(Message, Serialize, Deserialize)]
+#[rtype(result = "()")]
+pub struct MsgAdminCreateCompany {
+    pub admin_id: u32,
+    pub company_id: usize,
+    pub global_limit: u64,
+}
+
+#[derive(Message, Serialize, Deserialize)]
+#[rtype(result = "()")]
+pub struct MsgAdminCreateCard {
+    pub admin_id: u32,
+    pub card_id: usize,
+    pub company_id: usize,
+    pub individual_limit: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct MsgAdminCreateResponse {
+    pub success: bool,
+    pub message: String,
+}
+
 //Enviado por el Vehículo (TCP) a la Estación (Listener)
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct VehicleChargeRequest {
@@ -43,6 +67,8 @@ pub enum AdminToCentralMsg {
     RequestLock(MsgAdminRequestLock),
     UpdateLimit(MsgAdminUpdateLimit),
     ReleaseLock(MsgAdminReleaseLock),
+    CreateCompany(MsgAdminCreateCompany),
+    CreateCard(MsgAdminCreateCard),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +77,7 @@ pub enum CentralToAdminMsg {
     LockGranted(MsgAdminLockGranted),
     LockDenied(MsgAdminLockDenied),
     UpdateResponse(MsgAdminUpdateResponse),
+    CreateResponse(MsgAdminCreateResponse),
 }
 
 // task de STDIN -> Cerebro del admin
@@ -427,6 +454,7 @@ pub struct ActMsgBulkTimeout;
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct MsgBalanceCheckQuery {
+    pub subserver_id: u32,
     pub card_id: usize,
     pub transaction_id: u64,
     pub station_id: u32,
@@ -471,6 +499,7 @@ pub struct MsgGlobalCacheUpdate {
 pub struct MsgAdminDataResponse {
     pub company_data: CentralCompanyData,
     pub cards_data: HashMap<usize, CentralCardData>,
+    pub warning: Option<String>,
 }
 
 //Administrador -> Servidor Central (TCP)

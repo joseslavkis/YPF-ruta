@@ -85,6 +85,7 @@ async fn admin_read_loop(
             }
         }
     }
+    central_addr.do_send(ActMsgAdminDisconnected { admin_id });
 }
 
 //recibe órdenes del cerebro y las escribe en el socket.

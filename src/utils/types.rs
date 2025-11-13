@@ -69,3 +69,31 @@ pub struct StationCardCache {
     pub hard_limit_price: u64,
     pub last_known_global_spent: u64,
 }
+
+#[derive(Clone, Debug)]
+pub struct LockRequest {
+    pub admin_id: u32,
+}
+
+impl From<CentralCardData> for FullCardData {
+    fn from(central: CentralCardData) -> Self {
+        FullCardData {
+            company_id: central.company_id,
+            individual_limit_price: central.individual_limit_price,
+            company_global_limit_price: 0,
+            soft_limit_price: central.soft_limit,
+            hard_limit_price: central.hard_limit,
+            last_known_global_spent: central.current_spent,
+        }
+    }
+}
+
+impl From<FullCardData> for StationCardCache {
+    fn from(f: FullCardData) -> Self {
+        StationCardCache {
+            soft_limit_price: f.soft_limit_price,
+            hard_limit_price: f.hard_limit_price,
+            last_known_global_spent: f.last_known_global_spent,
+        }
+    }
+}
