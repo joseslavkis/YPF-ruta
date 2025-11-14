@@ -210,7 +210,7 @@ impl Actor for RegionalCoordinator {
         self.schedule_bulk_timeout_check(ctx);
 
         ctx.run_later(Duration::from_secs(5), |act, ctx| {
-            if act.leader_id.is_none() {
+            if act.leader_id.is_none()  {
                 act.start_election(ctx);
             }
         });
@@ -563,6 +563,9 @@ impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
                     if let Some(peer_addr) = self.active_peers.get(&id) {
                         peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Ok(self.id as u32)));
                     }
+                    if self.is_leader {
+                        return;
+                    }
                 }
                 self.start_election(ctx)
             }
@@ -575,6 +578,8 @@ impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
 
             PeerToPeerMsg::Coordinator(id) => {
                 println!("[Coord. {}] Nuevo líder anunciado: {}", self.id, id);
+                self.waiting_for_ok = false;
+                self.is_leader = false;
                 self.leader_id = Some(id as usize);
             }
 
