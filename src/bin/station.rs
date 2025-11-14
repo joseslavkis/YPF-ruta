@@ -14,8 +14,14 @@ async fn main() {
     let station_info = get_station_info(&config_map, station_id);
     let leader_info = find_leader(&config_map, station_id);
 
-    let subserver_addr = parse_address(&leader_info.ip, leader_info.port, station_id, "Subservidor líder");
-    let station_listen_addr = parse_address(&station_info.ip, station_info.port, station_id, "escucha");
+    let subserver_addr = parse_address(
+        &leader_info.ip,
+        leader_info.port,
+        station_id,
+        "Subservidor líder",
+    );
+    let station_listen_addr =
+        parse_address(&station_info.ip, station_info.port, station_id, "escucha");
 
     println!(
         "[Estación {}]: Escuchará vehículos en {} y conectará al líder en {}",
@@ -40,7 +46,10 @@ fn parse_station_id() -> u32 {
 
 fn load_configuration(station_id: u32) -> std::collections::HashMap<usize, ProcesoInfo> {
     config::load_config("mapa.json").unwrap_or_else(|e| {
-        eprintln!("[Estación {}]: Error al cargar mapa.json: {}", station_id, e);
+        eprintln!(
+            "[Estación {}]: Error al cargar mapa.json: {}",
+            station_id, e
+        );
         std::process::exit(1);
     })
 }
@@ -53,7 +62,10 @@ fn get_station_info(
         .get(&(station_id as usize))
         .filter(|info| info.role == "station")
         .unwrap_or_else(|| {
-            eprintln!("[Estación {}] Error: No se encontró a sí misma en mapa.json", station_id);
+            eprintln!(
+                "[Estación {}] Error: No se encontró a sí misma en mapa.json",
+                station_id
+            );
             std::process::exit(1);
         })
 }
@@ -80,7 +92,10 @@ fn find_leader(
 
 fn parse_address(ip: &Ipv4Addr, port: u16, station_id: u32, description: &str) -> SocketAddr {
     format!("{}:{}", ip, port).parse().unwrap_or_else(|e| {
-        eprintln!("[Estación {}]: Error al parsear la dirección de {}: {}", station_id, description, e);
+        eprintln!(
+            "[Estación {}]: Error al parsear la dirección de {}: {}",
+            station_id, description, e
+        );
         std::process::exit(1);
     })
 }
@@ -91,7 +106,8 @@ async fn start_station(
     station_listen_addr: SocketAddr,
     config_map: std::collections::HashMap<usize, ProcesoInfo>,
 ) {
-    let _station_addr = Station::new(station_id, subserver_addr, station_listen_addr, config_map).start();
+    let _station_addr =
+        Station::new(station_id, subserver_addr, station_listen_addr, config_map).start();
 
     println!("[Estación {}]: Actor de Estación arrancado.", station_id);
 

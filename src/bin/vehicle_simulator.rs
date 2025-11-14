@@ -6,10 +6,7 @@ use tp_grupal_arustrados::config::{self, ProcesoInfo};
 use tp_grupal_arustrados::utils::messages::{VehicleChargeRequest, VehicleChargeResponse};
 use tp_grupal_arustrados::utils::types::Fuel;
 
-fn find_station_addr(
-    map: &HashMap<usize, ProcesoInfo>,
-    station_id: usize,
-) -> Option<SocketAddr> {
+fn find_station_addr(map: &HashMap<usize, ProcesoInfo>, station_id: usize) -> Option<SocketAddr> {
     map.get(&station_id)
         .filter(|info| info.role == "station")
         .and_then(|info| {
@@ -65,8 +62,7 @@ async fn run_vehicle_simulation(
     match TcpStream::connect(station_addr).await {
         Ok(mut stream) => {
             println!("[Vehículo Tarj. {}] Conectado.", card_id);
-            let fuels = vec![("Regular", 900.0),
-                             ("Premium", 1050.0), ("Diesel", 1100.0)];
+            let fuels = [("Regular", 900.0), ("Premium", 1050.0), ("Diesel", 1100.0)];
             let fuel = Fuel {
                 fuel_type: fuels[card_id % fuels.len()].0.parse().unwrap_or_default(),
                 price_per_liter: fuels[card_id % fuels.len()].1,
@@ -79,16 +75,23 @@ async fn run_vehicle_simulation(
 
             if let Ok(payload) = bincode::serialize(&request) {
                 let len = payload.len() as u32;
-                if stream.write_u32(len).await.is_err() || stream.write_all(&payload).await.is_err() {
+                if stream.write_u32(len).await.is_err() || stream.write_all(&payload).await.is_err()
+                {
                     eprintln!("[Vehículo Tarj. {}] Error al enviar solicitud.", card_id);
                     return;
                 }
             } else {
-                eprintln!("[Vehículo Tarj. {}] Error al serializar solicitud.", card_id);
+                eprintln!(
+                    "[Vehículo Tarj. {}] Error al serializar solicitud.",
+                    card_id
+                );
                 return;
             }
 
-            println!("[Vehículo Tarj. {}] Solicitud enviada, esperando respuesta...", card_id);
+            println!(
+                "[Vehículo Tarj. {}] Solicitud enviada, esperando respuesta...",
+                card_id
+            );
 
             match stream.read_u32().await {
                 Ok(len) if len > 0 => {
@@ -98,16 +101,28 @@ async fn run_vehicle_simulation(
                             if resp.approved {
                                 println!("[Vehículo Tarj. {}] Carga APROBADA.", card_id);
                             } else {
-                                println!("[Vehículo Tarj. {}] Carga RECHAZADA. Motivo: {:?}", card_id, resp.reason);
+                                println!(
+                                    "[Vehículo Tarj. {}] Carga RECHAZADA. Motivo: {:?}",
+                                    card_id, resp.reason
+                                );
                             }
                         } else {
-                            eprintln!("[Vehículo Tarj. {}] Error al deserializar respuesta.", card_id);
+                            eprintln!(
+                                "[Vehículo Tarj. {}] Error al deserializar respuesta.",
+                                card_id
+                            );
                         }
                     } else {
-                        eprintln!("[Vehículo Tarj. {}] Error al leer payload de respuesta.", card_id);
+                        eprintln!(
+                            "[Vehículo Tarj. {}] Error al leer payload de respuesta.",
+                            card_id
+                        );
                     }
                 }
-                _ => eprintln!("[Vehículo Tarj. {}] Estación cerró la conexión inesperadamente.", card_id),
+                _ => eprintln!(
+                    "[Vehículo Tarj. {}] Estación cerró la conexión inesperadamente.",
+                    card_id
+                ),
             }
         }
         Err(e) => {

@@ -1,3 +1,5 @@
+use crate::utils::messages::*;
+use crate::utils::types::*;
 use actix::prelude::*;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -5,8 +7,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
-use crate::utils::messages::*;
-use crate::utils::types::*;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdminLockState {
@@ -40,17 +40,25 @@ impl Administrator {
 
     fn handle_cli_command(&mut self, command: String) -> bool {
         let parts: Vec<&str> = command.split_whitespace().collect();
-        if parts.is_empty() { return true; }
+        if parts.is_empty() {
+            return true;
+        }
 
         if !self.is_connected {
-            println!("\n[Admin {}] Error: No conectado al Servidor Central.", self.id);
+            println!(
+                "\n[Admin {}] Error: No conectado al Servidor Central.",
+                self.id
+            );
             return true;
         }
 
         let conn_tx = match &self.conn_tx {
             Some(tx) => tx,
             None => {
-                println!("\n[Admin {}] Error: Canal de conexión no disponible.", self.id);
+                println!(
+                    "\n[Admin {}] Error: Canal de conexión no disponible.",
+                    self.id
+                );
                 return true;
             }
         };
@@ -65,7 +73,10 @@ impl Administrator {
                 false
             }
             "lock_card" => {
-                if parts.len() < 2 { println!("Uso: lock_card <card_id>"); return true; }
+                if parts.len() < 2 {
+                    println!("Uso: lock_card <card_id>");
+                    return true;
+                }
                 if let Ok(card_id) = parts[1].parse::<usize>() {
                     let msg = AdminToCentralMsg::RequestLock(MsgAdminRequestLock {
                         admin_id: self.id,
@@ -73,11 +84,19 @@ impl Administrator {
                     });
                     conn_tx.try_send(msg).ok();
                     false
-                } else { println!("Error: <card_id> debe ser un número."); true }
+                } else {
+                    println!("Error: <card_id> debe ser un número.");
+                    true
+                }
             }
             "set_card" => {
-                if parts.len() < 3 { println!("Uso: set_card <card_id> <new_limit>"); return true; }
-                if let (Ok(card_id), Ok(new_limit)) = (parts[1].parse::<usize>(), parts[2].parse::<u64>()) {
+                if parts.len() < 3 {
+                    println!("Uso: set_card <card_id> <new_limit>");
+                    return true;
+                }
+                if let (Ok(card_id), Ok(new_limit)) =
+                    (parts[1].parse::<usize>(), parts[2].parse::<u64>())
+                {
                     let msg = AdminToCentralMsg::UpdateLimit(MsgAdminUpdateLimit {
                         admin_id: self.id,
                         resource: LockedResource::Card(card_id),
@@ -85,10 +104,16 @@ impl Administrator {
                     });
                     conn_tx.try_send(msg).ok();
                     false
-                } else { println!("Error: <card_id> o <new_limit> inválidos."); true }
+                } else {
+                    println!("Error: <card_id> o <new_limit> inválidos.");
+                    true
+                }
             }
             "release_card" => {
-                if parts.len() < 2 { println!("Uso: release_card <card_id>"); return true; }
+                if parts.len() < 2 {
+                    println!("Uso: release_card <card_id>");
+                    return true;
+                }
                 if let Ok(card_id) = parts[1].parse::<usize>() {
                     let msg = AdminToCentralMsg::ReleaseLock(MsgAdminReleaseLock {
                         admin_id: self.id,
@@ -97,10 +122,16 @@ impl Administrator {
                     conn_tx.try_send(msg).ok();
                     self.lock_state = AdminLockState::Idle;
                     true
-                } else { println!("Error: <card_id> debe ser un número."); true }
+                } else {
+                    println!("Error: <card_id> debe ser un número.");
+                    true
+                }
             }
             "lock_company" => {
-                if parts.len() < 2 { println!("Uso: lock_company <company_id>"); return true; }
+                if parts.len() < 2 {
+                    println!("Uso: lock_company <company_id>");
+                    return true;
+                }
                 if let Ok(company_id) = parts[1].parse::<usize>() {
                     let msg = AdminToCentralMsg::RequestLock(MsgAdminRequestLock {
                         admin_id: self.id,
@@ -108,11 +139,19 @@ impl Administrator {
                     });
                     conn_tx.try_send(msg).ok();
                     false
-                } else { println!("Error: <company_id> debe ser un número."); true }
+                } else {
+                    println!("Error: <company_id> debe ser un número.");
+                    true
+                }
             }
             "set_company" => {
-                if parts.len() < 3 { println!("Uso: set_company <company_id> <new_limit>"); return true; }
-                if let (Ok(company_id), Ok(new_limit)) = (parts[1].parse::<usize>(), parts[2].parse::<u64>()) {
+                if parts.len() < 3 {
+                    println!("Uso: set_company <company_id> <new_limit>");
+                    return true;
+                }
+                if let (Ok(company_id), Ok(new_limit)) =
+                    (parts[1].parse::<usize>(), parts[2].parse::<u64>())
+                {
                     let msg = AdminToCentralMsg::UpdateLimit(MsgAdminUpdateLimit {
                         admin_id: self.id,
                         resource: LockedResource::Company(company_id),
@@ -120,10 +159,16 @@ impl Administrator {
                     });
                     conn_tx.try_send(msg).ok();
                     false
-                } else { println!("Error: <company_id> o <new_limit> inválidos."); true }
+                } else {
+                    println!("Error: <company_id> o <new_limit> inválidos.");
+                    true
+                }
             }
             "release_company" => {
-                if parts.len() < 2 { println!("Uso: release_company <company_id>"); return true; }
+                if parts.len() < 2 {
+                    println!("Uso: release_company <company_id>");
+                    return true;
+                }
                 if let Ok(company_id) = parts[1].parse::<usize>() {
                     let msg = AdminToCentralMsg::ReleaseLock(MsgAdminReleaseLock {
                         admin_id: self.id,
@@ -132,13 +177,19 @@ impl Administrator {
                     conn_tx.try_send(msg).ok();
                     self.lock_state = AdminLockState::Idle;
                     true
-                } else { println!("Error: <company_id> debe ser un número."); true }
+                } else {
+                    println!("Error: <company_id> debe ser un número.");
+                    true
+                }
             }
             "create_company" => {
                 if parts.len() < 3 {
-                    println!("Uso: create_company <company_id> <global_limit>"); return true;
+                    println!("Uso: create_company <company_id> <global_limit>");
+                    return true;
                 }
-                if let (Ok(company_id), Ok(global_limit)) = (parts[1].parse::<usize>(), parts[2].parse::<u64>()) {
+                if let (Ok(company_id), Ok(global_limit)) =
+                    (parts[1].parse::<usize>(), parts[2].parse::<u64>())
+                {
                     let msg = AdminToCentralMsg::CreateCompany(MsgAdminCreateCompany {
                         admin_id: self.id,
                         company_id,
@@ -147,15 +198,20 @@ impl Administrator {
                     conn_tx.try_send(msg).ok();
                     false
                 } else {
-                    println!("Error: <company_id> o <global_limit> inválidos."); true
+                    println!("Error: <company_id> o <global_limit> inválidos.");
+                    true
                 }
             }
             "create_card" => {
                 if parts.len() < 4 {
-                    println!("Uso: create_card <card_id> <company_id> <individual_limit>"); return true;
+                    println!("Uso: create_card <card_id> <company_id> <individual_limit>");
+                    return true;
                 }
-                if let (Ok(card_id), Ok(company_id), Ok(individual_limit)) =
-                    (parts[1].parse::<usize>(), parts[2].parse::<usize>(), parts[3].parse::<u64>()) {
+                if let (Ok(card_id), Ok(company_id), Ok(individual_limit)) = (
+                    parts[1].parse::<usize>(),
+                    parts[2].parse::<usize>(),
+                    parts[3].parse::<u64>(),
+                ) {
                     let msg = AdminToCentralMsg::CreateCard(MsgAdminCreateCard {
                         admin_id: self.id,
                         card_id,
@@ -165,10 +221,11 @@ impl Administrator {
                     conn_tx.try_send(msg).ok();
                     false
                 } else {
-                    println!("Error: IDs o límite inválidos."); true
+                    println!("Error: IDs o límite inválidos.");
+                    true
                 }
             }
-            
+
             _ => {
                 println!("Comando desconocido: '{}'", command);
                 true
@@ -187,7 +244,12 @@ impl Actor for Administrator {
         self.conn_tx = Some(tx);
         self.is_connected = false;
 
-        actix::spawn(launch_admin_connector(self.id, ctx.address(), self.central_addr, rx));
+        actix::spawn(launch_admin_connector(
+            self.id,
+            ctx.address(),
+            self.central_addr,
+            rx,
+        ));
     }
 }
 
@@ -212,7 +274,10 @@ impl Handler<ActMsgCliCommand> for Administrator {
 impl Handler<ActMsgAdminResponse> for Administrator {
     type Result = ();
     fn handle(&mut self, msg: ActMsgAdminResponse, _ctx: &mut Context<Self>) -> Self::Result {
-        println!("\n[Admin {}] (Cerebro): Recibida respuesta del Central.", self.id);
+        println!(
+            "\n[Admin {}] (Cerebro): Recibida respuesta del Central.",
+            self.id
+        );
 
         match msg.0 {
             CentralToAdminMsg::DataResponse(data) => {
@@ -223,14 +288,20 @@ impl Handler<ActMsgAdminResponse> for Administrator {
                 self.lock_state = AdminLockState::HasLock(lock.resource);
             }
             CentralToAdminMsg::LockDenied(lock) => {
-                println!("Lock DENEGADO para: {:?}. Motivo: {}", lock.resource, lock.reason);
+                println!(
+                    "Lock DENEGADO para: {:?}. Motivo: {}",
+                    lock.resource, lock.reason
+                );
                 self.lock_state = AdminLockState::Idle;
             }
             CentralToAdminMsg::UpdateResponse(resp) => {
                 if resp.success {
                     println!("Límite actualizado EXITOSAMENTE para {:?}", resp.resource);
                 } else {
-                    println!("Error al actualizar límite para {:?}: {:?}", resp.resource, resp.reason);
+                    println!(
+                        "Error al actualizar límite para {:?}: {:?}",
+                        resp.resource, resp.reason
+                    );
                 }
             }
             CentralToAdminMsg::CreateResponse(resp) => {
@@ -252,7 +323,7 @@ impl Handler<ActMsgAdminConnected> for Administrator {
     type Result = ();
     fn handle(&mut self, _msg: ActMsgAdminConnected, _ctx: &mut Context<Self>) -> Self::Result {
         self.is_connected = true;
-        
+
         //opcional pero queda bien todo
         //self.handle_cli_command("see".to_string());
     }
@@ -260,8 +331,15 @@ impl Handler<ActMsgAdminConnected> for Administrator {
 
 impl Handler<ActMsgToAdminDisconnected> for Administrator {
     type Result = ();
-    fn handle(&mut self, _msg: ActMsgToAdminDisconnected, _ctx: &mut Context<Self>) -> Self::Result {
-        println!("\n[Admin {}] (Cerebro): Desconectado del Servidor Central. Reintentando...", self.id);
+    fn handle(
+        &mut self,
+        _msg: ActMsgToAdminDisconnected,
+        _ctx: &mut Context<Self>,
+    ) -> Self::Result {
+        println!(
+            "\n[Admin {}] (Cerebro): Desconectado del Servidor Central. Reintentando...",
+            self.id
+        );
         self.is_connected = false;
         self.lock_state = AdminLockState::Idle;
 
@@ -283,7 +361,8 @@ async fn launch_admin_connector(
             admin_id, central_addr
         );
 
-        match TcpStream::connect(central_addr).await {//no es busy wait por este await
+        match TcpStream::connect(central_addr).await {
+            //no es busy wait por este await
             Ok(stream) => {
                 let (mut reader, mut writer) = stream.into_split();
 
@@ -294,7 +373,9 @@ async fn launch_admin_connector(
 
                 if let Ok(payload) = bincode::serialize(&handshake) {
                     let len = payload.len() as u32;
-                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                    if writer.write_u32(len).await.is_err()
+                        || writer.write_all(&payload).await.is_err()
+                    {
                         println!("[Admin {} Conn]: Error al enviar Handshake.", admin_id);
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         continue;
@@ -362,7 +443,7 @@ async fn launch_admin_connector(
                 println!("[Admin {} Conn]: Error al conectar: {}.", admin_id, e);
             }
         }
-        
+
         cerebro_addr.do_send(ActMsgToAdminDisconnected);
         tokio::time::sleep(Duration::from_secs(5)).await;
     }

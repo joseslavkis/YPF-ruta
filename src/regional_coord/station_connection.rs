@@ -125,7 +125,9 @@ impl Handler<ActMsgSendToStation> for StationConnection {
                     if let Ok(payload) = bincode::serialize(&msg.0) {
                         let len = payload.len() as u32;
 
-                        if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        if writer.write_u32(len).await.is_err()
+                            || writer.write_all(&payload).await.is_err()
+                        {
                             println!("[StationConn {}] Error enviando mensaje", station_id);
                             should_disconnect = true;
                         } else {
@@ -136,15 +138,17 @@ impl Handler<ActMsgSendToStation> for StationConnection {
 
                     (writer, should_disconnect, coordinator)
                 }
-                    .into_actor(self)
-                    .map(|(w, should_disconnect, coordinator), act, ctx| {
-                        if should_disconnect {
-                            coordinator.do_send(ActMsgStationDisconnected { station_id: act.station_id });
-                            ctx.stop();
-                        } else {
-                            act.writer = Some(w);
-                        }
-                    }),
+                .into_actor(self)
+                .map(|(w, should_disconnect, coordinator), act, ctx| {
+                    if should_disconnect {
+                        coordinator.do_send(ActMsgStationDisconnected {
+                            station_id: act.station_id,
+                        });
+                        ctx.stop();
+                    } else {
+                        act.writer = Some(w);
+                    }
+                }),
             )
         } else {
             Box::pin(fut::ready(()))

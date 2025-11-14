@@ -1,19 +1,17 @@
+use crate::central_server::admin_connection::AdminConnection;
+use crate::central_server::subserver_connection::SubserverConnection;
+use crate::regional_coord::peer_connection::PeerConnection;
+use crate::regional_coord::station_connection::StationConnection;
 use crate::station::pump::Pump;
 pub(crate) use crate::utils::types::{
     CentralCardData, CentralCompanyData, Fuel, FullCardData, LockedResource, OfflineSale,
     StationCardCache,
 };
+use crate::utils::types::{CentralServerClientType, SubserverClientType};
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tokio::sync::oneshot;
-use crate::central_server::admin_connection::AdminConnection;
-use crate::central_server::subserver_connection::SubserverConnection;
-use crate::regional_coord::peer_connection::PeerConnection;
-use crate::regional_coord::station_connection::StationConnection;
-use crate::utils::types::{CentralServerClientType, SubserverClientType};
-
-
 
 #[derive(Message, Serialize, Deserialize)]
 #[rtype(result = "()")]
@@ -211,7 +209,6 @@ pub struct MsgHandshakeCentralServer {
     pub id: u32,
 }
 
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MsgHandshakeSubserver {
     pub client_type: SubserverClientType,
@@ -238,6 +235,7 @@ pub enum PeerToPeerMsg {
     Coordinator(u32),
     Ping(u32),
     Pong(u32),
+    ReadLoopFailed(),
 }
 
 /// Subservidor -> Subservidor
@@ -261,11 +259,9 @@ pub struct ActMsgCentralConnected;
 #[rtype(result = "()")]
 pub struct ActMsgCentralDisconnected;
 
-
 #[derive(Message)]
 #[rtype(result = "()")]
 pub struct ActMsgCentralMessage(pub CentralToSubserverMsg);
-
 
 //Subserver --> Central
 #[derive(Message)]
@@ -322,18 +318,22 @@ pub struct MsgConnectionLost;
 #[rtype(result = "()")]
 pub struct MsgConnectionRestored;
 
-
-
 //Oreja (Subservidor) -> Cerebro (Subservidor)
 //Envuelve el reporte TCP de ventas offline de una Estación.
 #[derive(Message, Debug)]
 #[rtype(result = "MsgSyncAck")] // Devuelve el struct de red
 pub struct ActMsgReportOfflineSale(pub MsgReportOfflineSale);
 
-/*
-ACA FALTAN ELECTION MSGS, HEARTBEATS, ETC.
+/// Mensaje que se envía cuando falla el loop de lectura de un PeerConnection
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgReadLoopFailed;
 
-*/
+/// Mensaje que se envía cuando se recibe un Pong de un
+/// coordinador peer
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgPongReceived;
 
 //Estacion -> Subservidor (TCP)
 //Petición de validación para una venta online.
@@ -491,17 +491,14 @@ pub struct MsgAdminRequestData {
 
 //Servidor Central -> Subservidor (TCP)
 //Propagación proactiva de un cambio de límite.
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct MsgGlobalCacheUpdate {
     pub card_id: usize,
     pub data: FullCardData,
 }
 //Servidor Central -> Administrador (TCP)
 //Respuesta a MsgAdminRequestData.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[derive(Debug)]
-#[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct MsgAdminDataResponse {
     pub company_data: CentralCompanyData,
     pub cards_data: HashMap<usize, CentralCardData>,
@@ -524,8 +521,7 @@ pub struct MsgAdminLockGranted {
 }
 
 //Servidor Central -> Administrador (TCP)
-#[derive(serde::Serialize, serde::Deserialize)]
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct MsgAdminLockDenied {
     pub resource: LockedResource,
     pub reason: String,
@@ -554,9 +550,7 @@ pub struct MsgAdminUpdateResponse {
 //Administrador -> Servidor Central (TCP)
 #[derive(Message)]
 #[rtype(result = "()")]
-#[derive(serde::Serialize, serde::Deserialize)]
-#[derive(Debug)]
-#[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct MsgAdminReleaseLock {
     pub admin_id: u32,
     pub resource: LockedResource,

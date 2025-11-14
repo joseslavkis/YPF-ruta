@@ -1,7 +1,7 @@
-use tp_grupal_arustrados::utils::utils::extract_id;
-use tp_grupal_arustrados::utils::utils::extract_config_map;
 use actix::prelude::*;
 use tp_grupal_arustrados::central_server::server::CentralServer;
+use tp_grupal_arustrados::utils::utils::extract_config_map;
+use tp_grupal_arustrados::utils::utils::extract_id;
 
 #[actix_rt::main]
 async fn main() {
