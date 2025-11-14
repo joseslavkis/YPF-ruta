@@ -1,4 +1,4 @@
-use crate::utils::messages::{ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer, ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation, ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest, CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeSubserver, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, SubserverToCentralMsg, SubserverToStationMsg};
+use crate::utils::messages::{ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage, ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer, ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation, ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest, CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeSubserver, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, SubserverToCentralMsg, SubserverToStationMsg};
 use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType};
 use actix::prelude::*;
 use std::collections::HashMap;
@@ -20,21 +20,21 @@ pub struct RegionalCoordinator {
     map: HashMap<usize, ProcesoInfo>,
     card_cache: HashMap<usize, FullCardData>,
     unreported_spent: HashMap<usize, u64>,
-    last_station_sale_timestamp: HashMap<u32, u64>,
     is_leader: bool,
     pending_risk_checks: HashMap<(u32, u64), MsgPaymentRequest>,
-    leader_id: usize,
+    leader_id: Option<usize>,
     active_stations: HashMap<u32, Addr<StationConnection>>,
     active_peers: HashMap<u32, Addr<PeerConnection>>,
     central_conn_tx: Option<Sender<SubserverToCentralMsg>>,
+    waiting_for_ok: bool,
 }
 
 impl RegionalCoordinator {
     pub fn new(id: usize, map: HashMap<usize, ProcesoInfo>) -> Result<Self, Box<dyn std::error::Error>> {
         println!(
-            "[Coord. {}] (Cerebro): Creado. Asumiendo rol de Líder (ID {}).",
-            id, id
-        ); //todo!:logica bully omitida
+            "[Coord. {}] (Cerebro): Creado",
+            id
+        );
 
         if !map.values().any(|info| info.role == "central_server") {
             let msg = format!("[Coord. {}] Error: 'central_server' no encontrado en map.", id);
@@ -47,13 +47,13 @@ impl RegionalCoordinator {
             map,
             card_cache: HashMap::new(),
             unreported_spent: HashMap::new(),
-            last_station_sale_timestamp: HashMap::new(),
-            is_leader: true,
+            is_leader: false,
             pending_risk_checks: HashMap::new(),
-            leader_id: id,
+            leader_id: None,
             active_stations: HashMap::new(),
             active_peers: HashMap::new(),
             central_conn_tx: None,
+            waiting_for_ok: false,
         })
     }
 
@@ -107,6 +107,55 @@ impl RegionalCoordinator {
             println!("[Coord. {}] Sin conexión al Central → bulk retenido", self.id);
         }
     }
+
+    /// Función que inicia una elección Bully
+    /// Es llamada por aquel que nota la desconexión del líder
+    fn start_election(&mut self, ctx: &mut Context<Self>) {
+        if self.waiting_for_ok {
+            println!("[Coord. {}] Ya estoy en una elección → ignorando nueva solicitud.", self.id);
+            return;
+        }
+
+        println!("[Coord. {}] Iniciando elección Bully...", self.id);
+        self.leader_id = None;
+        let mut any_higher = false;
+
+        // Envío mensajes a mis pares con mayor ID
+        for peer_id in self.active_peers.keys() {
+            if *peer_id > self.id as u32 {
+                if let Some(peer_addr) = self.active_peers.get(peer_id) {
+                    peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Election(self.id as u32)));
+                    self.waiting_for_ok = true;
+                    any_higher = true;
+                }
+            }
+        }
+
+        if any_higher {
+            ctx.run_later(Duration::from_secs(5), |_, ctx| {
+                ctx.address().do_send(ActMsgElectionTimeout);
+            });
+        } else {
+            // No había pares con ID mayor
+            self.become_leader();
+        }
+    }
+
+    /// Función llamada cuando el coordinador se convierte en líder
+    fn become_leader(&mut self) {
+        println!("[Coord. {}] No se recibieron OKs → me convierto en líder.", self.id);
+        self.is_leader = true;
+        self.leader_id = Some(self.id);
+
+        for peer_id in self.active_peers.keys() {
+            if *peer_id != self.id as u32 {
+                if let Some(peer_addr) = self.active_peers.get(peer_id) {
+                    peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Coordinator(self.id as u32)));
+                }
+            }
+        }
+        self.waiting_for_ok = false;
+    }
 }
 
 impl Actor for RegionalCoordinator {
@@ -159,7 +208,14 @@ impl Actor for RegionalCoordinator {
             ));
         }
         self.schedule_bulk_timeout_check(ctx);
+
+        ctx.run_later(Duration::from_secs(5), |act, ctx| {
+            if act.leader_id.is_none() {
+                act.start_election(ctx);
+            }
+        });
     }
+
 }
 
 async fn launch_peer_connector(
@@ -219,8 +275,6 @@ async fn launch_peer_connector(
     }
 }
 
-
-
 async fn launch_central_connector(
     coord_id: usize,
     cerebro_addr: Addr<RegionalCoordinator>,
@@ -238,14 +292,12 @@ async fn launch_central_connector(
                 println!("[Coord. {} CentralConn]: Conectado.", coord_id);
                 let (mut reader, mut writer) = stream.into_split();
 
-                // --- INICIO DE CORRECCIÓN ---
-                // 1. Construir el handshake (el STRUCT, no el enum)
                 let handshake = MsgHandshakeCentralServer {
                     client_type: CentralServerClientType::RegionalCoordinator,
                     id: coord_id as u32,
                 };
 
-                // 2. Serializar y enviar el handshake ANTES del bucle
+                // Serializar y enviar el handshake ANTES del bucle
                 if let Ok(payload) = bincode::serialize(&handshake) {
                     let len = payload.len() as u32;
                     if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() || writer.flush().await.is_err() {
@@ -258,16 +310,13 @@ async fn launch_central_connector(
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue; // Reintentar conexión
                 }
-                // --- FIN DE CORRECCIÓN ---
-
 
                 cerebro_addr.do_send(ActMsgCentralConnected); // Notificar al cerebro
 
-                // 3. Iniciar el bucle para mensajes POST-handshake
+                // Iniciar el bucle para mensajes POST-handshake
                 loop {
                     tokio::select! {
                         Some(msg_to_send) = receiver.recv() => {
-                            // (No enviar Handshake aquí)
                             if let SubserverToCentralMsg::Handshake(_) = msg_to_send {
                                 // Ignorar si el handler de ActMsgCentralConnected lo envía por error
                                 continue; 
@@ -495,25 +544,61 @@ impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
                 eprintln!("[Coord. {}] Peer {} desconectado, pero no se encontró en el mapa para reconectar.", my_id, msg.peer_id);
             }
         }
-        //todo!: si era el lider aca se deberia enviar mensaje election.
+        
+        if Some(peer_id_usize) == self.leader_id {
+            println!("[Coord. {}] Líder desconectado → iniciando elección Bully.", self.id);
+            self.start_election(ctx);
+        }
     }
 }
 
 impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
     type Result = ();
 
-    fn handle(&mut self, msg: ActMsgPeerMessage, _ctx: &mut Context<Self>) {
+    fn handle(&mut self, msg: ActMsgPeerMessage, ctx: &mut Context<Self>) {
         println!("[Coord. {}] Mensaje de peer {}: {:?}", self.id, msg.peer_id, msg.msg);
         match msg.msg {
             PeerToPeerMsg::Election(id) => {
-                // todo!: lógica bully
+                if id < self.id as u32 {
+                    if let Some(peer_addr) = self.active_peers.get(&id) {
+                        peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Ok(self.id as u32)));
+                    }
+                }
+                self.start_election(ctx)
             }
+
+            PeerToPeerMsg::Ok(_) => {
+                println!("[Coord. {}] Recibido OK de peer {}. No soy el líder.", self.id, msg.peer_id);
+                self.waiting_for_ok = false;
+                self.is_leader = false;
+            }
+
+            PeerToPeerMsg::Coordinator(id) => {
+                println!("[Coord. {}] Nuevo líder anunciado: {}", self.id, id);
+                self.leader_id = Some(id as usize);
+            }
+
             PeerToPeerMsg::Ping(_) => {
                 if let Some(peer_addr) = self.active_peers.get(&msg.peer_id) {
                     peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Pong(self.id as u32)));
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Handler para el mensaje de timeout de elección
+/// Esto sucede cuando un coordinador que envía mensajes de elección no recibe 
+/// ningún OK en el tiempo esperado
+impl Handler<ActMsgElectionTimeout> for RegionalCoordinator {
+    type Result = ();
+
+    fn handle(&mut self, _msg: ActMsgElectionTimeout, _ctx: &mut Context<Self>) {
+        if self.waiting_for_ok {
+            self.become_leader();
+        } else {
+            println!("[Coord. {}] (Cerebro): Timeout de elección recibido, pero no estaba esperando OKs.", self.id);
         }
     }
 }
@@ -614,7 +699,7 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
 impl Handler<ActMsgStationOfflineSale> for RegionalCoordinator {
     type Result = ();
 
-    fn handle(&mut self, msg: ActMsgStationOfflineSale, _ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(&mut self, _msg: ActMsgStationOfflineSale, _ctx: &mut Context<Self>) -> Self::Result {
         todo!()
     }
 }

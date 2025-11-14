@@ -1,11 +1,7 @@
 use tp_grupal_arustrados::utils::utils::extract_id;
 use tp_grupal_arustrados::utils::utils::extract_config_map;
 use actix::prelude::*;
-use std::collections::HashMap;
-use std::env;
 use tp_grupal_arustrados::central_server::server::CentralServer;
-use tp_grupal_arustrados::config;
-use tp_grupal_arustrados::config::ProcesoInfo;
 
 #[actix_rt::main]
 async fn main() {

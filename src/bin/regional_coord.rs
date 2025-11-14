@@ -22,7 +22,7 @@ async fn main() {
         }
     };
 
-    let coordinator_addr = coordinator.start();
+    coordinator.start();
 
     println!(
         "[Coord. {}]: Actor Cerebro (RegionalCoordinator) iniciado.",

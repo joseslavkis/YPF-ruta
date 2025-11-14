@@ -240,6 +240,12 @@ pub enum PeerToPeerMsg {
     Pong(u32),
 }
 
+/// Subservidor -> Subservidor
+/// Mensaje que indica que el tiempo de espera para recibir un OK ha expirado (elección Bully)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgElectionTimeout;
+
 #[derive(Message)]
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
