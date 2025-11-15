@@ -176,21 +176,36 @@ impl RegionalCoordinator {
 
     /// Función llamada cuando el coordinador se convierte en líder
     fn become_leader(&mut self) {
-        println!(
-            "[Coord. {}] No se recibieron OKs → me convierto en líder.",
-            self.id
-        );
+        println!("[Coord. {}] ¡Me convierto en LÍDER! Anunciando...", self.id);
         self.is_leader = true;
         self.leader_id = Some(self.id);
 
         for peer_id in self.active_peers.keys() {
-            if *peer_id != self.id as u32 {
-                if let Some(peer_addr) = self.active_peers.get(peer_id) {
-                    peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Coordinator(self.id as u32)));
-                }
+            if let Some(peer_conn) = self.active_peers.get(peer_id) {
+                peer_conn.do_send(ActMsgSendToPeer(PeerToPeerMsg::Coordinator(self.id as u32)));
             }
         }
         self.waiting_for_ok = false;
+
+        self.notify_stations_new_leader();
+    }
+
+    /// Notifica a todas las estaciones conectadas que este coordinador es el nuevo líder
+    fn notify_stations_new_leader(&self) {
+        println!(
+            "[Coord. {}] Notificando a {} estaciones que soy el nuevo líder.",
+            self.id,
+            self.active_stations.len()
+        );
+
+        for station_id in self.active_stations.keys() {
+            println!(
+                "[Coord. {}] → Estación {} informada del nuevo líder.",
+                self.id, station_id
+            );
+            // Por ahora solo logueamos. En el futuro, podrías enviar un mensaje
+            // a la estación para que actualice su referencia al líder.
+        }
     }
 }
 
@@ -311,7 +326,8 @@ async fn launch_peer_connector(
                     coord_id, peer_id
                 );
 
-                let conn = PeerConnection::new(peer_id, coord_id as u32, stream, cerebro_addr.clone());
+                let conn =
+                    PeerConnection::new(peer_id, coord_id as u32, stream, cerebro_addr.clone());
                 let addr = conn.start();
 
                 cerebro_addr.do_send(ActMsgRegisterPeer { peer_id, addr });
@@ -501,8 +517,13 @@ async fn handle_incoming_connection(
             });
         }
         SubserverClientType::PeerSubserver => {
-            let peer_conn =
-                PeerConnection::new(handshake.id, coord_id as u32, stream, coordinator_addr.clone()).start();
+            let peer_conn = PeerConnection::new(
+                handshake.id,
+                coord_id as u32,
+                stream,
+                coordinator_addr.clone(),
+            )
+            .start();
             coordinator_addr.do_send(ActMsgRegisterPeer {
                 peer_id: handshake.id,
                 addr: peer_conn,
@@ -602,12 +623,27 @@ impl Handler<ActMsgRegisterStation> for RegionalCoordinator {
 impl Handler<ActMsgRegisterPeer> for RegionalCoordinator {
     type Result = ();
 
-    fn handle(&mut self, msg: ActMsgRegisterPeer, _ctx: &mut Context<Self>) {
+    fn handle(&mut self, msg: ActMsgRegisterPeer, ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] (Cerebro): Par subservidor registrado con ID {}",
             self.id, msg.peer_id
         );
+
+        let is_first_peer = self.active_peers.is_empty();
         self.active_peers.entry(msg.peer_id).or_insert(msg.addr);
+
+        // Si es el primer peer que se conecta y aún no tenemos líder, iniciar elección
+        if is_first_peer && self.leader_id.is_none() {
+            println!(
+                "[Coord. {}] Primer peer conectado → iniciando elección Bully para determinar líder.",
+                self.id
+            );
+            ctx.run_later(Duration::from_millis(100), |act, ctx| {
+                if act.leader_id.is_none() {
+                    act.start_election(ctx);
+                }
+            });
+        }
     }
 }
 
@@ -680,7 +716,18 @@ impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
                     if let Some(peer_addr) = self.active_peers.get(&id) {
                         peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Ok(self.id as u32)));
                     }
+
+                    // Si ya soy líder, reafirmo mi liderazgo enviando Coordinator
                     if self.is_leader {
+                        println!(
+                            "[Coord. {}] Soy líder actual → reafirmando liderazgo a peer {}",
+                            self.id, id
+                        );
+                        if let Some(peer_addr) = self.active_peers.get(&id) {
+                            peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Coordinator(
+                                self.id as u32,
+                            )));
+                        }
                         return;
                     }
                 }

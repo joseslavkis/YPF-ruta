@@ -1,15 +1,14 @@
 use crate::regional_coord::coordinator::RegionalCoordinator;
 use crate::utils::messages::{
-    ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgPongReceived, ActMsgReadLoopFailed, 
-    ActMsgSendToPeer, PeerToPeerMsg
+    ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgPongReceived, ActMsgReadLoopFailed,
+    ActMsgSendToPeer, PeerToPeerMsg,
 };
 use actix::prelude::*;
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use std::time::Instant;
 use tokio::time::Duration;
-
 
 pub struct PeerConnection {
     peer_id: u32,
@@ -17,7 +16,7 @@ pub struct PeerConnection {
     coordinator_addr: Addr<RegionalCoordinator>,
     stream: Option<TcpStream>,
     writer: Option<OwnedWriteHalf>,
-    last_pong_received: Instant
+    last_pong_received: Instant,
 }
 
 impl PeerConnection {
@@ -33,7 +32,7 @@ impl PeerConnection {
             coordinator_addr,
             stream: Some(stream),
             writer: None,
-            last_pong_received: Instant::now()
+            last_pong_received: Instant::now(),
         }
     }
 }
