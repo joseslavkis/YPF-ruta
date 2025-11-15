@@ -1,7 +1,7 @@
-use std::collections::HashMap;
-use std::env;
 use crate::config;
 use crate::config::ProcesoInfo;
+use std::collections::HashMap;
+use std::env;
 
 pub fn extract_config_map() -> HashMap<usize, ProcesoInfo> {
     let config_map = match config::load_config("mapa.json") {

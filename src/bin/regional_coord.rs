@@ -1,14 +1,14 @@
-use tp_grupal_arustrados::utils::utils::extract_id;
-use tp_grupal_arustrados::utils::utils::extract_config_map;
 use actix::prelude::*;
 use tp_grupal_arustrados::regional_coord::coordinator::RegionalCoordinator;
+use tp_grupal_arustrados::utils::utils::extract_config_map;
+use tp_grupal_arustrados::utils::utils::extract_id;
 
 #[actix_rt::main]
 async fn main() {
     let coord_id = extract_id("regional_coord".to_string());
 
     println!("[Coord. {}]: Iniciando...", coord_id);
-    
+
     let config_map = extract_config_map();
 
     let coordinator = match RegionalCoordinator::new(coord_id as usize, config_map) {
@@ -22,7 +22,7 @@ async fn main() {
         }
     };
 
-    let coordinator_addr = coordinator.start();
+    coordinator.start();
 
     println!(
         "[Coord. {}]: Actor Cerebro (RegionalCoordinator) iniciado.",

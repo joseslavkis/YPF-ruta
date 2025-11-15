@@ -5,8 +5,10 @@ use crate::utils::messages::{
     MsgConnectionRestored, MsgFinalDecision, MsgHandshakeSubserver, MsgPaymentRequest,
     StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse,
 };
+use crate::utils::types::{OfflineSale, StationCardCache, SubserverClientType};
 use actix::prelude::*;
 use bincode;
+use rand::Rng;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::vec;
@@ -15,8 +17,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, Duration};
-use crate::utils::types::{OfflineSale, StationCardCache, SubserverClientType};
-use rand::Rng;
 
 const NUM_PUMPS: usize = 4;
 
@@ -69,7 +69,10 @@ impl Actor for Station {
             let pump_addr = Pump::new(i, ctx.address().clone()).start();
             self.pump_addrs.push(pump_addr);
         }
-        println!("[Estación {}] (Cerebro): {} Surtidores creados.", self.id, NUM_PUMPS);
+        println!(
+            "[Estación {}] (Cerebro): {} Surtidores creados.",
+            self.id, NUM_PUMPS
+        );
 
         let (tx, rx) = mpsc::channel(100);
         self.ear_tx = Some(tx);
@@ -97,24 +100,36 @@ async fn launch_vehicle_listener(
     let listener = match TcpListener::bind(listen_addr).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[Estación {} Listener]: Error al bindear en {}: {}", station_id, listen_addr, e);
+            eprintln!(
+                "[Estación {} Listener]: Error al bindear en {}: {}",
+                station_id, listen_addr, e
+            );
             return;
         }
     };
 
-    println!("[Estación {} Listener]: Escuchando vehículos en {}", station_id, listen_addr);
+    println!(
+        "[Estación {} Listener]: Escuchando vehículos en {}",
+        station_id, listen_addr
+    );
 
     loop {
         match listener.accept().await {
             Ok((stream, peer_addr)) => {
-                println!("[Estación {} Listener]: Nuevo vehículo conectado desde {}", station_id, peer_addr);
+                println!(
+                    "[Estación {} Listener]: Nuevo vehículo conectado desde {}",
+                    station_id, peer_addr
+                );
                 let pumps = pump_addrs.clone();
                 actix::spawn(async move {
                     handle_vehicle_connection(stream, pumps).await;
                 });
             }
             Err(e) => {
-                eprintln!("[Estación {} Listener]: Error al aceptar conexión: {}", station_id, e);
+                eprintln!(
+                    "[Estación {} Listener]: Error al aceptar conexión: {}",
+                    station_id, e
+                );
             }
         }
     }
@@ -156,11 +171,13 @@ async fn handle_vehicle_connection(mut stream: TcpStream, pump_addrs: Vec<Addr<P
         sender: tx,
     });
 
-    match rx.await {//espero la respuesta del pump
+    match rx.await {
+        //espero la respuesta del pump
         Ok(response) => {
             if let Ok(payload) = bincode::serialize(&response) {
                 let len = payload.len() as u32;
-                if stream.write_u32(len).await.is_err() || stream.write_all(&payload).await.is_err() {
+                if stream.write_u32(len).await.is_err() || stream.write_all(&payload).await.is_err()
+                {
                     eprintln!("[VehicleConn]: Error al enviar respuesta al vehículo");
                 }
             }
@@ -171,7 +188,6 @@ async fn handle_vehicle_connection(mut stream: TcpStream, pump_addrs: Vec<Addr<P
     }
 }
 
-
 async fn launch_station_ear(
     station_id: u32,
     cerebro_addr: Addr<Station>,
@@ -179,7 +195,10 @@ async fn launch_station_ear(
     mut receiver: Receiver<Vec<u8>>,
 ) {
     loop {
-        println!("[Estación {} Oreja]: Intentando conectar a Subservidor en {}...", station_id, subserver_addr);
+        println!(
+            "[Estación {} Oreja]: Intentando conectar a Subservidor en {}...",
+            station_id, subserver_addr
+        );
 
         match TcpStream::connect(subserver_addr).await {
             Ok(stream) => {
@@ -192,12 +211,20 @@ async fn launch_station_ear(
                 };
                 if let Ok(payload) = bincode::serialize(&handshake) {
                     let len = payload.len() as u32;
-                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
-                        println!("[Estación {} Oreja]: Error al enviar Handshake.", station_id);
+                    if writer.write_u32(len).await.is_err()
+                        || writer.write_all(&payload).await.is_err()
+                    {
+                        println!(
+                            "[Estación {} Oreja]: Error al enviar Handshake.",
+                            station_id
+                        );
                         break;
                     }
                 } else {
-                    println!("[Estación {} Oreja]: Error al serializar Handshake.", station_id);
+                    println!(
+                        "[Estación {} Oreja]: Error al serializar Handshake.",
+                        station_id
+                    );
                     break;
                 }
                 cerebro_addr.do_send(MsgConnectionRestored);
@@ -219,7 +246,7 @@ async fn launch_station_ear(
                                         println!("[Estación {} Oreja]: Error al leer payload: {}.", station_id, e);
                                         break;
                                     }
-                                    
+
                                     match bincode::deserialize::<SubserverToStationMsg>(&buf) {
                                         Ok(SubserverToStationMsg::PaymentResponse(response)) => {
                                             cerebro_addr.do_send(ActMsgPaymentResponse(response));
@@ -280,7 +307,7 @@ impl Handler<MsgAskForSale> for Station {
         self.transaction_counter += 1;
 
         self.pending_requests.insert(t_id, msg.pump_addr.clone());
-        
+
         let request = MsgPaymentRequest {
             station_id: self.id,
             card_id: msg.card_id,
@@ -294,7 +321,10 @@ impl Handler<MsgAskForSale> for Station {
             Ok(payload) => {
                 if let Some(tx) = &self.ear_tx {
                     if let Err(e) = tx.try_send(payload) {
-                        println!("[Estación {}] (Cerebro): Error al enviar a Oreja: {}", self.id, e);
+                        println!(
+                            "[Estación {}] (Cerebro): Error al enviar a Oreja: {}",
+                            self.id, e
+                        );
                         self.pending_requests.remove(&t_id);
                         msg.pump_addr.do_send(MsgFinalDecision {
                             approved: false,
@@ -304,7 +334,10 @@ impl Handler<MsgAskForSale> for Station {
                 }
             }
             Err(e) => {
-                println!("[Estación {}] (Cerebro): Error al serializar: {}", self.id, e);
+                println!(
+                    "[Estación {}] (Cerebro): Error al serializar: {}",
+                    self.id, e
+                );
                 self.pending_requests.remove(&t_id);
                 msg.pump_addr.do_send(MsgFinalDecision {
                     approved: false,
@@ -345,7 +378,10 @@ impl Handler<MsgConnectionLost> for Station {
 
     fn handle(&mut self, _msg: MsgConnectionLost, _ctx: &mut Context<Self>) -> Self::Result {
         if self.is_online {
-            println!("[Estación {}] (Cerebro): Conexión perdida. Modo OFFLINE.", self.id);
+            println!(
+                "[Estación {}] (Cerebro): Conexión perdida. Modo OFFLINE.",
+                self.id
+            );
             self.is_online = false;
         }
     }
@@ -356,7 +392,10 @@ impl Handler<MsgConnectionRestored> for Station {
 
     fn handle(&mut self, _msg: MsgConnectionRestored, _ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_online {
-            println!("[Estación {}] (Cerebro): Conexión recuperada. Modo ONLINE.", self.id);
+            println!(
+                "[Estación {}] (Cerebro): Conexión recuperada. Modo ONLINE.",
+                self.id
+            );
             self.is_online = true;
         }
     }

@@ -1,16 +1,24 @@
-use crate::utils::messages::{ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer, ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation, ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest, CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeSubserver, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, SubserverToCentralMsg, SubserverToStationMsg};
-use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType};
-use actix::prelude::*;
-use std::collections::HashMap;
-use std::net::{SocketAddr};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use std::time::Duration;
-use tokio::sync::mpsc;
-use tokio::sync::mpsc::{Receiver, Sender};
 use crate::config::ProcesoInfo;
 use crate::regional_coord::peer_connection::PeerConnection;
 use crate::regional_coord::station_connection::StationConnection;
+use crate::utils::messages::{
+    ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage,
+    ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer,
+    ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation,
+    ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest,
+    CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeSubserver,
+    MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, SubserverToCentralMsg,
+    SubserverToStationMsg,
+};
+use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType};
+use actix::prelude::*;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::{Receiver, Sender};
 
 const BULK_TIMEOUT_SECS: u64 = 10;
 const BULK_MIN_AMOUNT: u64 = 2000;
@@ -20,26 +28,32 @@ pub struct RegionalCoordinator {
     map: HashMap<usize, ProcesoInfo>,
     card_cache: HashMap<usize, FullCardData>,
     unreported_spent: HashMap<usize, u64>,
-    last_station_sale_timestamp: HashMap<u32, u64>,
     is_leader: bool,
     pending_risk_checks: HashMap<(u32, u64), MsgPaymentRequest>,
-    leader_id: usize,
+    leader_id: Option<usize>,
     active_stations: HashMap<u32, Addr<StationConnection>>,
     active_peers: HashMap<u32, Addr<PeerConnection>>,
     central_conn_tx: Option<Sender<SubserverToCentralMsg>>,
+    waiting_for_ok: bool,
 }
 
 impl RegionalCoordinator {
-    pub fn new(id: usize, map: HashMap<usize, ProcesoInfo>) -> Result<Self, Box<dyn std::error::Error>> {
-        println!(
-            "[Coord. {}] (Cerebro): Creado. Asumiendo rol de Líder (ID {}).",
-            id, id
-        ); //todo!:logica bully omitida
+    pub fn new(
+        id: usize,
+        map: HashMap<usize, ProcesoInfo>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        println!("[Coord. {}] (Cerebro): Creado", id);
 
         if !map.values().any(|info| info.role == "central_server") {
-            let msg = format!("[Coord. {}] Error: 'central_server' no encontrado en map.", id);
+            let msg = format!(
+                "[Coord. {}] Error: 'central_server' no encontrado en map.",
+                id
+            );
             eprintln!("{}", msg);
-            return Err(Box::new(std::io::Error::new(std::io::ErrorKind::NotFound, msg)));
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                msg,
+            )));
         }
 
         Ok(RegionalCoordinator {
@@ -47,27 +61,34 @@ impl RegionalCoordinator {
             map,
             card_cache: HashMap::new(),
             unreported_spent: HashMap::new(),
-            last_station_sale_timestamp: HashMap::new(),
-            is_leader: true,
+            is_leader: false,
             pending_risk_checks: HashMap::new(),
-            leader_id: id,
+            leader_id: None,
             active_stations: HashMap::new(),
             active_peers: HashMap::new(),
             central_conn_tx: None,
+            waiting_for_ok: false,
         })
     }
 
     fn get_my_listen_addr(&self) -> Option<SocketAddr> {
-        let id_usize = self.id as usize;
+        let id_usize = self.id;
         self.map.get(&id_usize).and_then(|info| {
-            format!("{}:{}", info.ip, info.port).parse::<SocketAddr>().ok()
+            format!("{}:{}", info.ip, info.port)
+                .parse::<SocketAddr>()
+                .ok()
         })
     }
 
     fn get_central_server_addr(&self) -> Option<SocketAddr> {
-        self.map.values().find(|info| info.role == "central_server").and_then(|info| {
-            format!("{}:{}", info.ip, info.port).parse::<SocketAddr>().ok()
-        })
+        self.map
+            .values()
+            .find(|info| info.role == "central_server")
+            .and_then(|info| {
+                format!("{}:{}", info.ip, info.port)
+                    .parse::<SocketAddr>()
+                    .ok()
+            })
     }
 
     fn schedule_bulk_timeout_check(&self, ctx: &mut Context<Self>) {
@@ -78,7 +99,10 @@ impl RegionalCoordinator {
     }
 
     fn send_bulk_if_needed(&mut self, force: bool) {
-        println!("[Coord. {}] (Cerebro): Mi unreported spent es: {:?}", self.id, self.unreported_spent);
+        println!(
+            "[Coord. {}] (Cerebro): Mi unreported spent es: {:?}",
+            self.id, self.unreported_spent
+        );
         if self.unreported_spent.is_empty() {
             return;
         }
@@ -101,11 +125,72 @@ impl RegionalCoordinator {
                 println!("[Coord. {}] Enviado MsgReportBulk al Central", self.id);
                 self.unreported_spent.clear();
             } else {
-                println!("[Coord. {}] Canal de CentralConn lleno → bulk retenido", self.id);
+                println!(
+                    "[Coord. {}] Canal de CentralConn lleno → bulk retenido",
+                    self.id
+                );
             }
         } else {
-            println!("[Coord. {}] Sin conexión al Central → bulk retenido", self.id);
+            println!(
+                "[Coord. {}] Sin conexión al Central → bulk retenido",
+                self.id
+            );
         }
+    }
+
+    /// Función que inicia una elección Bully
+    /// Es llamada por aquel que nota la desconexión del líder
+    fn start_election(&mut self, ctx: &mut Context<Self>) {
+        if self.waiting_for_ok {
+            println!(
+                "[Coord. {}] Ya estoy en una elección → ignorando nueva solicitud.",
+                self.id
+            );
+            return;
+        }
+
+        println!("[Coord. {}] Iniciando elección Bully...", self.id);
+        self.leader_id = None;
+        let mut any_higher = false;
+
+        // Envío mensajes a mis pares con mayor ID
+        for peer_id in self.active_peers.keys() {
+            if *peer_id > self.id as u32 {
+                if let Some(peer_addr) = self.active_peers.get(peer_id) {
+                    peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Election(self.id as u32)));
+                    self.waiting_for_ok = true;
+                    any_higher = true;
+                }
+            }
+        }
+
+        if any_higher {
+            ctx.run_later(Duration::from_secs(5), |_, ctx| {
+                ctx.address().do_send(ActMsgElectionTimeout);
+            });
+        } else {
+            // No había pares con ID mayor
+            self.become_leader();
+        }
+    }
+
+    /// Función llamada cuando el coordinador se convierte en líder
+    fn become_leader(&mut self) {
+        println!(
+            "[Coord. {}] No se recibieron OKs → me convierto en líder.",
+            self.id
+        );
+        self.is_leader = true;
+        self.leader_id = Some(self.id);
+
+        for peer_id in self.active_peers.keys() {
+            if *peer_id != self.id as u32 {
+                if let Some(peer_addr) = self.active_peers.get(peer_id) {
+                    peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Coordinator(self.id as u32)));
+                }
+            }
+        }
+        self.waiting_for_ok = false;
     }
 }
 
@@ -136,7 +221,10 @@ impl Actor for RegionalCoordinator {
 
         for (peer_id_usize, info) in &self.map {
             if *peer_id_usize < self_id && info.role == "subservidor" {
-                println!("[Coord. {}] Iniciando tarea de conexión P2P para peer {}", self_id, peer_id_usize);
+                println!(
+                    "[Coord. {}] Iniciando tarea de conexión P2P para peer {}",
+                    self_id, peer_id_usize
+                );
 
                 let peer_info_clone = info.clone();
                 let cerebro_clone = cerebro_addr.clone();
@@ -159,6 +247,12 @@ impl Actor for RegionalCoordinator {
             ));
         }
         self.schedule_bulk_timeout_check(ctx);
+
+        ctx.run_later(Duration::from_secs(5), |act, ctx| {
+            if act.leader_id.is_none() {
+                act.start_election(ctx);
+            }
+        });
     }
 }
 
@@ -193,33 +287,46 @@ async fn launch_peer_connector(
                 };
                 if let Ok(payload) = bincode::serialize(&handshake) {
                     let len = payload.len() as u32;
-                    if stream.write_u32(len).await.is_err() || stream.write_all(&payload).await.is_err() || stream.flush().await.is_err() {
-                        println!("[Coord. {} PeerConn to {}]: Error enviando handshake. Reintentando...", coord_id, peer_id);
+                    if stream.write_u32(len).await.is_err()
+                        || stream.write_all(&payload).await.is_err()
+                        || stream.flush().await.is_err()
+                    {
+                        println!(
+                            "[Coord. {} PeerConn to {}]: Error enviando handshake. Reintentando...",
+                            coord_id, peer_id
+                        );
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         continue;
                     }
                 } else {
-                    println!("[Coord. {} PeerConn to {}]: Error serializando handshake. Tarea abortada.", coord_id, peer_id);
+                    println!(
+                        "[Coord. {} PeerConn to {}]: Error serializando handshake. Tarea abortada.",
+                        coord_id, peer_id
+                    );
                     return;
                 }
 
-                println!("[Coord. {} PeerConn to {}]: Conectado y handshake enviado.", coord_id, peer_id);
+                println!(
+                    "[Coord. {} PeerConn to {}]: Conectado y handshake enviado.",
+                    coord_id, peer_id
+                );
 
-                let conn = PeerConnection::new(peer_id, stream, cerebro_addr.clone());
+                let conn = PeerConnection::new(peer_id, coord_id as u32, stream, cerebro_addr.clone());
                 let addr = conn.start();
 
                 cerebro_addr.do_send(ActMsgRegisterPeer { peer_id, addr });
                 break;
             }
             Err(e) => {
-                println!("[Coord. {} PeerConn to {}]: Error al conectar: {}. Reintentando en 5s...", coord_id, peer_id, e);
+                println!(
+                    "[Coord. {} PeerConn to {}]: Error al conectar: {}. Reintentando en 5s...",
+                    coord_id, peer_id, e
+                );
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
     }
 }
-
-
 
 async fn launch_central_connector(
     coord_id: usize,
@@ -238,39 +345,43 @@ async fn launch_central_connector(
                 println!("[Coord. {} CentralConn]: Conectado.", coord_id);
                 let (mut reader, mut writer) = stream.into_split();
 
-                // --- INICIO DE CORRECCIÓN ---
-                // 1. Construir el handshake (el STRUCT, no el enum)
                 let handshake = MsgHandshakeCentralServer {
                     client_type: CentralServerClientType::RegionalCoordinator,
                     id: coord_id as u32,
                 };
 
-                // 2. Serializar y enviar el handshake ANTES del bucle
+                // Serializar y enviar el handshake ANTES del bucle
                 if let Ok(payload) = bincode::serialize(&handshake) {
                     let len = payload.len() as u32;
-                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() || writer.flush().await.is_err() {
-                        println!("[Coord. {} CentralConn]: Error al enviar Handshake.", coord_id);
+                    if writer.write_u32(len).await.is_err()
+                        || writer.write_all(&payload).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        println!(
+                            "[Coord. {} CentralConn]: Error al enviar Handshake.",
+                            coord_id
+                        );
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         continue; // Reintentar conexión
                     }
                 } else {
-                    println!("[Coord. {} CentralConn]: Error al serializar Handshake.", coord_id);
+                    println!(
+                        "[Coord. {} CentralConn]: Error al serializar Handshake.",
+                        coord_id
+                    );
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue; // Reintentar conexión
                 }
-                // --- FIN DE CORRECCIÓN ---
-
 
                 cerebro_addr.do_send(ActMsgCentralConnected); // Notificar al cerebro
 
-                // 3. Iniciar el bucle para mensajes POST-handshake
+                // Iniciar el bucle para mensajes POST-handshake
                 loop {
                     tokio::select! {
                         Some(msg_to_send) = receiver.recv() => {
-                            // (No enviar Handshake aquí)
                             if let SubserverToCentralMsg::Handshake(_) = msg_to_send {
                                 // Ignorar si el handler de ActMsgCentralConnected lo envía por error
-                                continue; 
+                                continue;
                             }
                             if !handle_outgoing(coord_id, &mut writer, msg_to_send).await {
                                 break;
@@ -285,7 +396,10 @@ async fn launch_central_connector(
                 }
             }
             Err(e) => {
-                println!("[Coord. {} CentralConn]: Error al conectar: {}.", coord_id, e);
+                println!(
+                    "[Coord. {} CentralConn]: Error al conectar: {}.",
+                    coord_id, e
+                );
             }
         }
 
@@ -294,7 +408,11 @@ async fn launch_central_connector(
     }
 }
 
-async fn launch_unified_server (coord_id: usize, coordinator_addr: Addr<RegionalCoordinator>, listen_addr: SocketAddr) {
+async fn launch_unified_server(
+    coord_id: usize,
+    coordinator_addr: Addr<RegionalCoordinator>,
+    listen_addr: SocketAddr,
+) {
     let listener = match TcpListener::bind(listen_addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -306,12 +424,18 @@ async fn launch_unified_server (coord_id: usize, coordinator_addr: Addr<Regional
         }
     };
 
-    println!("[Coord. {}] Servidor unificado escuchando en {}", coord_id, listen_addr);
+    println!(
+        "[Coord. {}] Servidor unificado escuchando en {}",
+        coord_id, listen_addr
+    );
 
     loop {
         match listener.accept().await {
             Ok((stream, addr)) => {
-                println!("[Coord. {}] Nueva conexión entrante desde {}", coord_id, addr);
+                println!(
+                    "[Coord. {}] Nueva conexión entrante desde {}",
+                    coord_id, addr
+                );
                 let addr_clone = coordinator_addr.clone();
                 actix::spawn(async move {
                     handle_incoming_connection(coord_id, addr_clone, stream).await;
@@ -327,7 +451,11 @@ async fn launch_unified_server (coord_id: usize, coordinator_addr: Addr<Regional
     }
 }
 
-async fn handle_incoming_connection(coord_id: usize, coordinator_addr: Addr<RegionalCoordinator>, mut stream: TcpStream) {
+async fn handle_incoming_connection(
+    coord_id: usize,
+    coordinator_addr: Addr<RegionalCoordinator>,
+    mut stream: TcpStream,
+) {
     let len = match stream.read_u32().await {
         Ok(l) => l,
         Err(e) => {
@@ -358,18 +486,23 @@ async fn handle_incoming_connection(coord_id: usize, coordinator_addr: Addr<Regi
             return;
         }
     };
-    println!("[Coord. {}] Handshake {:?} recibido de subservidor ID {}", coord_id, handshake.client_type, handshake.id);
+    println!(
+        "[Coord. {}] Handshake {:?} recibido de subservidor ID {}",
+        coord_id, handshake.client_type, handshake.id
+    );
 
     match handshake.client_type {
         SubserverClientType::Station => {
-            let station_conn = StationConnection::new(handshake.id, stream, coordinator_addr.clone()).start();
+            let station_conn =
+                StationConnection::new(handshake.id, stream, coordinator_addr.clone()).start();
             coordinator_addr.do_send(ActMsgRegisterStation {
                 station_id: handshake.id,
                 addr: station_conn,
             });
         }
         SubserverClientType::PeerSubserver => {
-            let peer_conn = PeerConnection::new(handshake.id, stream, coordinator_addr.clone()).start();
+            let peer_conn =
+                PeerConnection::new(handshake.id, coord_id as u32, stream, coordinator_addr.clone()).start();
             coordinator_addr.do_send(ActMsgRegisterPeer {
                 peer_id: handshake.id,
                 addr: peer_conn,
@@ -386,18 +519,27 @@ async fn handle_outgoing(
     let payload = match bincode::serialize(&msg_to_send) {
         Ok(p) => p,
         Err(e) => {
-            println!("[Coord. {} CentralConn]: Error al serializar: {}", coord_id, e);
+            println!(
+                "[Coord. {} CentralConn]: Error al serializar: {}",
+                coord_id, e
+            );
             return true;
         }
     };
 
     let len = payload.len() as u32;
     if writer.write_u32(len).await.is_err() {
-        println!("[Coord. {} CentralConn]: Error al escribir longitud.", coord_id);
+        println!(
+            "[Coord. {} CentralConn]: Error al escribir longitud.",
+            coord_id
+        );
         return false;
     }
     if writer.write_all(&payload).await.is_err() {
-        println!("[Coord. {} CentralConn]: Error al escribir payload.", coord_id);
+        println!(
+            "[Coord. {} CentralConn]: Error al escribir payload.",
+            coord_id
+        );
         return false;
     }
     true
@@ -412,7 +554,10 @@ async fn handle_incoming(
         Ok(len) if len > 0 => {
             let mut buf = vec![0u8; len as usize];
             if let Err(e) = reader.read_exact(&mut buf).await {
-                println!("[Coord. {} CentralConn]: Error al leer payload: {}.", coord_id, e);
+                println!(
+                    "[Coord. {} CentralConn]: Error al leer payload: {}.",
+                    coord_id, e
+                );
                 return false;
             }
             match bincode::deserialize::<CentralToSubserverMsg>(&buf) {
@@ -446,7 +591,10 @@ impl Handler<ActMsgRegisterStation> for RegionalCoordinator {
     type Result = ();
 
     fn handle(&mut self, msg: ActMsgRegisterStation, _ctx: &mut Context<Self>) {
-        println!("[Coord. {}] (Cerebro): Estación registrada con ID {}", self.id, msg.station_id);
+        println!(
+            "[Coord. {}] (Cerebro): Estación registrada con ID {}",
+            self.id, msg.station_id
+        );
         self.active_stations.insert(msg.station_id, msg.addr);
     }
 }
@@ -455,7 +603,10 @@ impl Handler<ActMsgRegisterPeer> for RegionalCoordinator {
     type Result = ();
 
     fn handle(&mut self, msg: ActMsgRegisterPeer, _ctx: &mut Context<Self>) {
-        println!("[Coord. {}] (Cerebro): Par subservidor registrado con ID {}", self.id, msg.peer_id);
+        println!(
+            "[Coord. {}] (Cerebro): Par subservidor registrado con ID {}",
+            self.id, msg.peer_id
+        );
         self.active_peers.entry(msg.peer_id).or_insert(msg.addr);
     }
 }
@@ -464,7 +615,10 @@ impl Handler<ActMsgStationDisconnected> for RegionalCoordinator {
     type Result = ();
 
     fn handle(&mut self, msg: ActMsgStationDisconnected, _ctx: &mut Context<Self>) {
-        println!("[Coord. {}] (Cerebro): Estación desconectada con ID {}", self.id, msg.station_id);
+        println!(
+            "[Coord. {}] (Cerebro): Estación desconectada con ID {}",
+            self.id, msg.station_id
+        );
         self.active_stations.remove(&msg.station_id);
     }
 }
@@ -473,7 +627,10 @@ impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
     type Result = ();
 
     fn handle(&mut self, msg: ActMsgPeerDisconnected, ctx: &mut Context<Self>) {
-        println!("[Coord. {}] (Cerebro): Par subservidor desconectado con ID {}", self.id, msg.peer_id);
+        println!(
+            "[Coord. {}] (Cerebro): Par subservidor desconectado con ID {}",
+            self.id, msg.peer_id
+        );
         self.active_peers.remove(&msg.peer_id);
 
         let my_id = self.id;
@@ -482,7 +639,10 @@ impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
         if peer_id_usize < my_id {
             if let Some(peer_info) = self.map.get(&peer_id_usize) {
                 if peer_info.role == "subservidor" {
-                    println!("[Coord. {}] Relanzando tarea de conexión P2P para peer {}", my_id, msg.peer_id);
+                    println!(
+                        "[Coord. {}] Relanzando tarea de conexión P2P para peer {}",
+                        my_id, msg.peer_id
+                    );
 
                     let peer_info_clone = peer_info.clone();
                     let cerebro_clone = ctx.address();
@@ -495,25 +655,69 @@ impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
                 eprintln!("[Coord. {}] Peer {} desconectado, pero no se encontró en el mapa para reconectar.", my_id, msg.peer_id);
             }
         }
-        //todo!: si era el lider aca se deberia enviar mensaje election.
+
+        if Some(peer_id_usize) == self.leader_id {
+            println!(
+                "[Coord. {}] Líder desconectado → iniciando elección Bully.",
+                self.id
+            );
+            self.start_election(ctx);
+        }
     }
 }
 
 impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
     type Result = ();
 
-    fn handle(&mut self, msg: ActMsgPeerMessage, _ctx: &mut Context<Self>) {
-        println!("[Coord. {}] Mensaje de peer {}: {:?}", self.id, msg.peer_id, msg.msg);
+    fn handle(&mut self, msg: ActMsgPeerMessage, ctx: &mut Context<Self>) {
+        println!(
+            "[Coord. {}] Mensaje de peer {}: {:?}",
+            self.id, msg.peer_id, msg.msg
+        );
         match msg.msg {
             PeerToPeerMsg::Election(id) => {
-                // todo!: lógica bully
-            }
-            PeerToPeerMsg::Ping(_) => {
-                if let Some(peer_addr) = self.active_peers.get(&msg.peer_id) {
-                    peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Pong(self.id as u32)));
+                if id < self.id as u32 {
+                    if let Some(peer_addr) = self.active_peers.get(&id) {
+                        peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Ok(self.id as u32)));
+                    }
+                    if self.is_leader {
+                        return;
+                    }
                 }
+                self.start_election(ctx)
+            }
+
+            PeerToPeerMsg::Ok(_) => {
+                println!(
+                    "[Coord. {}] Recibido OK de peer {}. No soy el líder.",
+                    self.id, msg.peer_id
+                );
+                self.waiting_for_ok = false;
+                self.is_leader = false;
+            }
+
+            PeerToPeerMsg::Coordinator(id) => {
+                println!("[Coord. {}] Nuevo líder anunciado: {}", self.id, id);
+                self.waiting_for_ok = false;
+                self.is_leader = false;
+                self.leader_id = Some(id as usize);
             }
             _ => {}
+        }
+    }
+}
+
+/// Handler para el mensaje de timeout de elección
+/// Esto sucede cuando un coordinador que envía mensajes de elección no recibe
+/// ningún OK en el tiempo esperado
+impl Handler<ActMsgElectionTimeout> for RegionalCoordinator {
+    type Result = ();
+
+    fn handle(&mut self, _msg: ActMsgElectionTimeout, _ctx: &mut Context<Self>) {
+        if self.waiting_for_ok {
+            self.become_leader();
+        } else {
+            println!("[Coord. {}] (Cerebro): Timeout de elección recibido, pero no estaba esperando OKs.", self.id);
         }
     }
 }
@@ -521,22 +725,33 @@ impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
 impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
     type Result = ();
 
-    fn handle(&mut self, msg: ActMsgStationPaymentRequest, _ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(
+        &mut self,
+        msg: ActMsgStationPaymentRequest,
+        _ctx: &mut Context<Self>,
+    ) -> Self::Result {
         let req = msg.request;
-        println!("[Coord. {}] (Cerebro): Recibida solicitud de pago (t_id: {}) de Estación {}", 
-                 self.id, req.transaction_id, msg.station_id);
+        println!(
+            "[Coord. {}] (Cerebro): Recibida solicitud de pago (t_id: {}) de Estación {}",
+            self.id, req.transaction_id, msg.station_id
+        );
 
         if let Some(card_cache) = self.card_cache.get_mut(&req.card_id) {
             let estimated_spent = card_cache.last_known_global_spent + req.amount_price;
 
             if estimated_spent < card_cache.soft_limit_price {
-                println!("[Coord. {}] (Cerebro): Aprobado localmente (Zona Segura).", self.id);
+                println!(
+                    "[Coord. {}] (Cerebro): Aprobado localmente (Zona Segura).",
+                    self.id
+                );
                 card_cache.last_known_global_spent = estimated_spent;
                 match self.unreported_spent.get_mut(&req.card_id) {
                     Some(total) => *total += req.amount_price,
-                    None => { self.unreported_spent.insert(req.card_id, req.amount_price); }
+                    None => {
+                        self.unreported_spent.insert(req.card_id, req.amount_price);
+                    }
                 }
-                
+
                 let response = MsgPaymentResponse {
                     transaction_id: req.transaction_id,
                     card_id: req.card_id,
@@ -547,18 +762,22 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
 
                 if let Some(station_conn) = self.active_stations.get(&msg.station_id) {
                     station_conn.do_send(ActMsgSendToStation(
-                        SubserverToStationMsg::PaymentResponse(response)
+                        SubserverToStationMsg::PaymentResponse(response),
                     ));
                 }
-                
+
                 self.send_bulk_if_needed(false);
                 return;
             }
         }
 
-        println!("[Coord. {}] (Cerebro): Zona de Riesgo/Caché vacía. Consultando al Central...", self.id);
+        println!(
+            "[Coord. {}] (Cerebro): Zona de Riesgo/Caché vacía. Consultando al Central...",
+            self.id
+        );
 
-        self.pending_risk_checks.insert((msg.station_id, req.transaction_id), req.clone());
+        self.pending_risk_checks
+            .insert((msg.station_id, req.transaction_id), req.clone());
 
         let query = MsgBalanceCheckQuery {
             subserver_id: self.id as u32,
@@ -569,7 +788,9 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
         };
 
         if let Some(central_tx) = &self.central_conn_tx {
-            central_tx.try_send(SubserverToCentralMsg::BalanceCheckQuery(query)).ok();
+            central_tx
+                .try_send(SubserverToCentralMsg::BalanceCheckQuery(query))
+                .ok();
         }
     }
 }
@@ -580,14 +801,18 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
     fn handle(&mut self, msg: ActMsgCentralMessage, _ctx: &mut Context<Self>) {
         match msg.0 {
             CentralToSubserverMsg::BalanceCheckResponse(resp) => {
-                println!("[Coord. {}] (Cerebro): Recibida BalanceCheckResponse (t_id: {}).", self.id, resp.transaction_id);
+                println!(
+                    "[Coord. {}] (Cerebro): Recibida BalanceCheckResponse (t_id: {}).",
+                    self.id, resp.transaction_id
+                );
 
                 if let Some(cache_data) = &resp.updated_cache_data {
                     self.card_cache.insert(resp.card_id, cache_data.clone());
                 }
 
                 if let Some(station_conn) = self.active_stations.get(&resp.station_id) {
-                    self.pending_risk_checks.remove(&(resp.station_id, resp.transaction_id));
+                    self.pending_risk_checks
+                        .remove(&(resp.station_id, resp.transaction_id));
 
                     let station_response = MsgPaymentResponse {
                         transaction_id: resp.transaction_id,
@@ -598,13 +823,16 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                     };
 
                     station_conn.do_send(ActMsgSendToStation(
-                        SubserverToStationMsg::PaymentResponse(station_response)
+                        SubserverToStationMsg::PaymentResponse(station_response),
                     ));
                 }
             }
 
             CentralToSubserverMsg::GlobalCacheUpdate(update) => {
-                println!("[Coord. {}] (Cerebro): Recibida GlobalCacheUpdate para tarjeta {}.", self.id, update.card_id);
+                println!(
+                    "[Coord. {}] (Cerebro): Recibida GlobalCacheUpdate para tarjeta {}.",
+                    self.id, update.card_id
+                );
                 self.card_cache.insert(update.card_id, update.data);
             }
         }
@@ -614,7 +842,7 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
 impl Handler<ActMsgStationOfflineSale> for RegionalCoordinator {
     type Result = ();
 
-    fn handle(&mut self, msg: ActMsgStationOfflineSale, _ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(&mut self, _msg: ActMsgStationOfflineSale, _ctx: &mut Context<Self>) -> Self::Result {
         todo!()
     }
 }
@@ -623,11 +851,13 @@ impl Handler<ActMsgBulkTimeout> for RegionalCoordinator {
     type Result = ();
 
     fn handle(&mut self, _msg: ActMsgBulkTimeout, _ctx: &mut Context<Self>) -> Self::Result {
-        println!("[Coord. {}] (Cerebro): Verificando envío de bulks por timeout.", self.id);
+        println!(
+            "[Coord. {}] (Cerebro): Verificando envío de bulks por timeout.",
+            self.id
+        );
         self.send_bulk_if_needed(true);
     }
 }
-
 
 impl Handler<ActMsgSendToCentral> for RegionalCoordinator {
     type Result = ();
@@ -635,10 +865,16 @@ impl Handler<ActMsgSendToCentral> for RegionalCoordinator {
     fn handle(&mut self, msg: ActMsgSendToCentral, _ctx: &mut Context<Self>) {
         if let Some(tx) = &self.central_conn_tx {
             if tx.try_send(msg.0).is_err() {
-                println!("[Coord. {}] (Cerebro): Error al enviar a Central (canal lleno).", self.id);
+                println!(
+                    "[Coord. {}] (Cerebro): Error al enviar a Central (canal lleno).",
+                    self.id
+                );
             }
         } else {
-            println!("[Coord. {}] (Cerebro): Intentando enviar a Central, pero no hay conexión.", self.id);
+            println!(
+                "[Coord. {}] (Cerebro): Intentando enviar a Central, pero no hay conexión.",
+                self.id
+            );
         }
     }
 }
@@ -647,7 +883,10 @@ impl Handler<ActMsgCentralConnected> for RegionalCoordinator {
     type Result = ();
 
     fn handle(&mut self, _msg: ActMsgCentralConnected, _ctx: &mut Context<Self>) -> Self::Result {
-        println!("[Coord. {}] (Cerebro): Conectado al Servidor Central.", self.id);
+        println!(
+            "[Coord. {}] (Cerebro): Conectado al Servidor Central.",
+            self.id
+        );
     }
 }
 

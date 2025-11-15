@@ -1,37 +1,50 @@
-use tokio::task::JoinHandle;
-use std::io::Write;
 use actix::prelude::*;
 use std::collections::HashMap;
 use std::env;
+use std::io::Write;
 use std::net::SocketAddr;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tp_grupal_arustrados::admin::admin::Administrator;
 use tp_grupal_arustrados::config::ProcesoInfo;
 use tp_grupal_arustrados::utils::messages::ActMsgCliCommand;
-use tp_grupal_arustrados::utils::utils::{extract_config_map};
+use tp_grupal_arustrados::utils::utils::extract_config_map;
 
 #[actix_rt::main]
 async fn main() {
     let (admin_id, company_id) = extract_ids();
-    println!("[Admin {}]: Iniciando para compañía {}...", admin_id, company_id);
+    println!(
+        "[Admin {}]: Iniciando para compañía {}...",
+        admin_id, company_id
+    );
 
     let config_map = extract_config_map();
 
     let central_addr = match find_central_server_addr(&config_map) {
         Some(addr) => addr,
         None => {
-            eprintln!("[Admin {}] Error: No se encontró 'central_server' en mapa.json", admin_id);
+            eprintln!(
+                "[Admin {}] Error: No se encontró 'central_server' en mapa.json",
+                admin_id
+            );
             std::process::exit(1);
         }
     };
 
-    println!("[Admin {}]: Conectando al Servidor Central en {}", admin_id, central_addr);
+    println!(
+        "[Admin {}]: Conectando al Servidor Central en {}",
+        admin_id, central_addr
+    );
 
     let admin_actor = Administrator::new(admin_id, central_addr, company_id as usize).start();
 
-    println!("[Admin {}]: Actor Cerebro (Administrator) iniciado.", admin_id);
-    println!(r#"
+    println!(
+        "[Admin {}]: Actor Cerebro (Administrator) iniciado.",
+        admin_id
+    );
+    println!(
+        r#"
 --- Comandos disponibles ---
   create_company <company_id> <global_limit>  - Crea una nueva compañía
   create_card <card_id> <company_id> <limit>  - Crea una nueva tarjeta para una compañía
@@ -48,8 +61,10 @@ async fn main() {
 
   exit                                  - Cierra esta terminal
 --------------------------------
-"#, company_id);
-    
+"#,
+        company_id
+    );
+
     let actor_addr_clone = admin_actor.clone();
     let stdin_task: JoinHandle<()> = tokio::spawn(async move {
         read_stdin_loop(actor_addr_clone).await;
@@ -60,7 +75,7 @@ async fn main() {
             println!("\n[Admin {}]: Apagando...", admin_id);
             stdin_task.abort();
             std::process::exit(0);
-        },
+        }
         Err(e) => {
             eprintln!("[Admin {}]: Error al esperar Ctrl+C: {}", admin_id, e);
             std::process::exit(1);
@@ -116,7 +131,9 @@ fn find_central_server_addr(map: &HashMap<usize, ProcesoInfo>) -> Option<SocketA
     map.values()
         .find(|info| info.role == "central_server")
         .and_then(|info| {
-            format!("{}:{}", info.ip, info.port).parse::<SocketAddr>().ok()
+            format!("{}:{}", info.ip, info.port)
+                .parse::<SocketAddr>()
+                .ok()
         })
 }
 

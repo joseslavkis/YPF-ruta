@@ -1,9 +1,11 @@
+use crate::central_server::server::CentralServer;
+use crate::utils::messages::{
+    ActMsgAdminDisconnected, ActMsgAdminRequest, ActMsgSendToAdmin, AdminToCentralMsg,
+};
 use actix::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use crate::central_server::server::CentralServer;
-use crate::utils::messages::{ActMsgAdminDisconnected, ActMsgAdminRequest, ActMsgSendToAdmin, AdminToCentralMsg};
 
 pub struct AdminConnection {
     admin_id: u32,
@@ -12,18 +14,10 @@ pub struct AdminConnection {
 }
 
 impl AdminConnection {
-    pub fn new(
-        admin_id: u32,
-        stream: TcpStream,
-        central_addr: Addr<CentralServer>,
-    ) -> Self {
+    pub fn new(admin_id: u32, stream: TcpStream, central_addr: Addr<CentralServer>) -> Self {
         let (reader, writer) = stream.into_split();
 
-        actix::spawn(admin_read_loop(
-            admin_id,
-            reader,
-            central_addr.clone(),
-        ));
+        actix::spawn(admin_read_loop(admin_id, reader, central_addr.clone()));
 
         AdminConnection {
             admin_id,
@@ -80,7 +74,10 @@ async fn admin_read_loop(
                 break;
             }
             Err(e) => {
-                println!("[AdminConn {}] Error de lectura (desconexión): {}", admin_id, e);
+                println!(
+                    "[AdminConn {}] Error de lectura (desconexión): {}",
+                    admin_id, e
+                );
                 break;
             }
         }
@@ -104,7 +101,9 @@ impl Handler<ActMsgSendToAdmin> for AdminConnection {
                     if let Ok(payload) = bincode::serialize(&msg.0) {
                         let len = payload.len() as u32;
 
-                        if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        if writer.write_u32(len).await.is_err()
+                            || writer.write_all(&payload).await.is_err()
+                        {
                             println!("[AdminConn {}] Error enviando mensaje", admin_id);
                             should_stop = true;
                         } else {
@@ -115,14 +114,14 @@ impl Handler<ActMsgSendToAdmin> for AdminConnection {
 
                     (writer, should_stop)
                 }
-                    .into_actor(self)
-                    .map(|(w, should_stop), act, ctx| {
-                        if should_stop {
-                            ctx.stop();
-                        } else {
-                            act.writer = Some(w);
-                        }
-                    }),
+                .into_actor(self)
+                .map(|(w, should_stop), act, ctx| {
+                    if should_stop {
+                        ctx.stop();
+                    } else {
+                        act.writer = Some(w);
+                    }
+                }),
             )
         } else {
             Box::pin(fut::ready(()))

@@ -44,7 +44,8 @@ impl Pump {
 
             self.station_actor.do_send(MsgAskForSale {
                 card_id: next_msg.request.card_id,
-                amount_price: (next_msg.request.liters * next_msg.request.fuel.price_per_liter) as u64,
+                amount_price: (next_msg.request.liters * next_msg.request.fuel.price_per_liter)
+                    as u64,
                 pump_addr: ctx.address(),
             });
         } else {
@@ -65,7 +66,11 @@ impl Actor for Pump {
 impl Handler<ActMsgProcessVehicleRequest> for Pump {
     type Result = ();
 
-    fn handle(&mut self, msg: ActMsgProcessVehicleRequest, ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(
+        &mut self,
+        msg: ActMsgProcessVehicleRequest,
+        ctx: &mut Context<Self>,
+    ) -> Self::Result {
         println!(
             "[Surtidor {}]: Vehículo (TCP) con tarjeta {} solicita {} litros de {}",
             self.id, msg.request.card_id, msg.request.liters, msg.request.fuel.fuel_type
@@ -75,9 +80,7 @@ impl Handler<ActMsgProcessVehicleRequest> for Pump {
             SurtidorState::Idle => {
                 println!("[Surtidor {}]: Libre. Atendiendo...", self.id);
 
-                self.state = SurtidorState::Busy {
-                    sender: msg.sender,
-                };
+                self.state = SurtidorState::Busy { sender: msg.sender };
 
                 self.station_actor.do_send(MsgAskForSale {
                     card_id: msg.request.card_id,
@@ -108,22 +111,34 @@ impl Handler<MsgFinalDecision> for Pump {
                 };
 
                 if response.approved {
-                    println!("[Surtidor {}]: Venta APROBADA. Respondiendo a tarea de red...", self.id);
+                    println!(
+                        "[Surtidor {}]: Venta APROBADA. Respondiendo a tarea de red...",
+                        self.id
+                    );
                 } else {
-                    println!("[Surtidor {}]: Venta RECHAZADA. Respondiendo a tarea de red...", self.id);
+                    println!(
+                        "[Surtidor {}]: Venta RECHAZADA. Respondiendo a tarea de red...",
+                        self.id
+                    );
                 }
 
                 (Some(sender), Some(response))
             }
             SurtidorState::Idle => {
-                println!("[Surtidor {}]: Recibida MsgFinalDecision en estado Idle (ignorando).", self.id);
+                println!(
+                    "[Surtidor {}]: Recibida MsgFinalDecision en estado Idle (ignorando).",
+                    self.id
+                );
                 (None, None)
             }
         };
 
         if let (Some(sender), Some(response)) = (sender, response) {
-            if let Err(_) = sender.send(response) {
-                println!("[Surtidor {}]: Error: Tarea de red (Vehículo) dejó de esperar la respuesta.", self.id);
+            if sender.send(response).is_err(){
+                println!(
+                    "[Surtidor {}]: Error: Tarea de red (Vehículo) dejó de esperar la respuesta.",
+                    self.id
+                );
             }
         }
 
