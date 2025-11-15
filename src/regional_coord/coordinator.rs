@@ -190,14 +190,8 @@ impl RegionalCoordinator {
         self.notify_stations_new_leader();
     }
 
-    /// Notifica a todas las estaciones conectadas que este coordinador es el nuevo líder
+    /// Notifica a todas las estaciones del mapa que este coordinador es el nuevo líder
     fn notify_stations_new_leader(&self) {
-        println!(
-            "[Coord. {}] Notificando a {} estaciones que soy el nuevo líder.",
-            self.id,
-            self.active_stations.len()
-        );
-
         let my_addr_str = if let Some(my_info) = self.map.get(&self.id) {
             format!("{}:{}", my_info.ip, my_info.port)
         } else {
@@ -210,19 +204,114 @@ impl RegionalCoordinator {
 
         let new_leader_msg = MsgNewLeader {
             new_leader_id: self.id as u32,
-            new_leader_addr: my_addr_str,
+            new_leader_addr: my_addr_str.clone(),
         };
 
-        for (station_id, station_conn) in &self.active_stations {
+        // Buscar todas las estaciones en el mapa e intentar notificarlas activamente
+        let stations_in_map: Vec<(usize, SocketAddr)> = self
+            .map
+            .iter()
+            .filter(|(_, info)| info.role == "station")
+            .filter_map(|(id, info)| {
+                format!("{}:{}", info.ip, info.port)
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .map(|addr| (*id, addr))
+            })
+            .collect();
+
+        if stations_in_map.is_empty() {
             println!(
-                "[Coord. {}] → Enviando notificación de nuevo líder a Estación {}",
-                self.id, station_id
+                "[Coord. {}] No hay estaciones en el mapa para notificar.",
+                self.id
             );
-            station_conn.do_send(ActMsgSendToStation(SubserverToStationMsg::NewLeader(
-                new_leader_msg.clone(),
-            )));
+            return;
         }
+
+        println!(
+            "[Coord. {}] Intentando notificar activamente a {} estaciones del mapa...",
+            self.id,
+            stations_in_map.len()
+        );
+
+        // Lanzar tarea asíncrona para notificar a todas las estaciones del mapa
+        let coord_id = self.id;
+        let msg = new_leader_msg.clone();
+        actix::spawn(async move {
+            for (station_id, station_addr) in stations_in_map {
+                if let Err(e) =
+                    notify_station_new_leader(coord_id, station_id, station_addr, msg.clone()).await
+                {
+                    println!(
+                        "[Coord. {}] No se pudo notificar a Estación {}: {}",
+                        coord_id, station_id, e
+                    );
+                }
+            }
+        });
     }
+}
+
+/// Función auxiliar para notificar a una estación específica sobre el nuevo líder
+async fn notify_station_new_leader(
+    coord_id: usize,
+    station_id: usize,
+    station_addr: SocketAddr,
+    msg: MsgNewLeader,
+) -> Result<(), String> {
+    // Intentar conectarse a la estación
+    let mut stream = TcpStream::connect(station_addr)
+        .await
+        .map_err(|e| format!("Error al conectar: {}", e))?;
+
+    println!(
+        "[Coord. {}] → Conectado a Estación {} en {} para notificar nuevo líder",
+        coord_id, station_id, station_addr
+    );
+
+    // Enviar handshake como subservidor
+    let handshake = MsgHandshakeSubserver {
+        client_type: SubserverClientType::PeerSubserver,
+        id: coord_id as u32,
+    };
+
+    let handshake_payload = bincode::serialize(&handshake)
+        .map_err(|e| format!("Error al serializar handshake: {}", e))?;
+
+    let len = handshake_payload.len() as u32;
+    stream
+        .write_u32(len)
+        .await
+        .map_err(|e| format!("Error al enviar handshake length: {}", e))?;
+    stream
+        .write_all(&handshake_payload)
+        .await
+        .map_err(|e| format!("Error al enviar handshake: {}", e))?;
+
+    // Enviar mensaje NewLeader
+    let new_leader_wrapped = SubserverToStationMsg::NewLeader(msg);
+    let payload = bincode::serialize(&new_leader_wrapped)
+        .map_err(|e| format!("Error al serializar mensaje: {}", e))?;
+
+    let len = payload.len() as u32;
+    stream
+        .write_u32(len)
+        .await
+        .map_err(|e| format!("Error al enviar mensaje length: {}", e))?;
+    stream
+        .write_all(&payload)
+        .await
+        .map_err(|e| format!("Error al enviar mensaje: {}", e))?;
+
+    println!(
+        "[Coord. {}] ✓ Notificación enviada a Estación {}",
+        coord_id, station_id
+    );
+
+    // Cerrar conexión (la estación se reconectará)
+    drop(stream);
+
+    Ok(())
 }
 
 impl Actor for RegionalCoordinator {

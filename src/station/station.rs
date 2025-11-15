@@ -89,8 +89,17 @@ impl Actor for Station {
         let station_id_clone = self.id;
         let listen_addr = self.listen_addr;
         let pump_addrs_clone = self.pump_addrs.clone();
+        let self_addr_clone = ctx.address();
+        let subserver_addr_shared_clone = self.subserver_addr.clone();
         actix::spawn(async move {
-            launch_vehicle_listener(station_id_clone, listen_addr, pump_addrs_clone).await;
+            launch_vehicle_listener(
+                station_id_clone,
+                listen_addr,
+                pump_addrs_clone,
+                self_addr_clone,
+                subserver_addr_shared_clone,
+            )
+            .await;
         });
     }
 }
@@ -99,6 +108,8 @@ async fn launch_vehicle_listener(
     station_id: u32,
     listen_addr: SocketAddr,
     pump_addrs: Vec<Addr<Pump>>,
+    station_addr: Addr<Station>,
+    subserver_addr: Arc<TokioRwLock<SocketAddr>>,
 ) {
     let listener = match TcpListener::bind(listen_addr).await {
         Ok(l) => l,
@@ -112,7 +123,7 @@ async fn launch_vehicle_listener(
     };
 
     println!(
-        "[Estación {} Listener]: Escuchando vehículos en {}",
+        "[Estación {} Listener]: Escuchando en {}",
         station_id, listen_addr
     );
 
@@ -120,12 +131,21 @@ async fn launch_vehicle_listener(
         match listener.accept().await {
             Ok((stream, peer_addr)) => {
                 println!(
-                    "[Estación {} Listener]: Nuevo vehículo conectado desde {}",
+                    "[Estación {} Listener]: Nueva conexión desde {}",
                     station_id, peer_addr
                 );
                 let pumps = pump_addrs.clone();
+                let station_addr_clone = station_addr.clone();
+                let subserver_addr_clone = subserver_addr.clone();
                 actix::spawn(async move {
-                    handle_vehicle_connection(stream, pumps).await;
+                    handle_incoming_connection(
+                        station_id,
+                        stream,
+                        pumps,
+                        station_addr_clone,
+                        subserver_addr_clone,
+                    )
+                    .await;
                 });
             }
             Err(e) => {
@@ -138,28 +158,132 @@ async fn launch_vehicle_listener(
     }
 }
 
-async fn handle_vehicle_connection(mut stream: TcpStream, pump_addrs: Vec<Addr<Pump>>) {
-    let request = match stream.read_u32().await {
-        Ok(len) if len > 0 => {
-            let mut buf = vec![0u8; len as usize];
-            if stream.read_exact(&mut buf).await.is_err() {
-                eprintln!("[VehicleConn]: Error al leer payload");
-                return;
-            }
-            match bincode::deserialize::<VehicleChargeRequest>(&buf) {
-                Ok(req) => req,
-                Err(e) => {
-                    eprintln!("[VehicleConn]: Error al deserializar request: {}", e);
-                    return;
-                }
-            }
-        }
+async fn handle_incoming_connection(
+    station_id: u32,
+    mut stream: TcpStream,
+    pump_addrs: Vec<Addr<Pump>>,
+    station_addr: Addr<Station>,
+    subserver_addr: Arc<TokioRwLock<SocketAddr>>,
+) {
+    // Leer el primer mensaje
+    let len = match stream.read_u32().await {
+        Ok(l) if l > 0 => l,
         _ => {
-            eprintln!("[VehicleConn]: Error al leer longitud o conexión cerrada");
+            eprintln!("[Estación {} Listener]: Error al leer longitud", station_id);
             return;
         }
     };
 
+    let mut buf = vec![0u8; len as usize];
+    if stream.read_exact(&mut buf).await.is_err() {
+        eprintln!("[Estación {} Listener]: Error al leer payload", station_id);
+        return;
+    }
+
+    // Intentar deserializar como handshake de coordinador
+    if let Ok(handshake) = bincode::deserialize::<MsgHandshakeSubserver>(&buf) {
+        println!(
+            "[Estación {} Listener]: Handshake recibido de coordinador ID {}",
+            station_id, handshake.id
+        );
+
+        // Es un coordinador notificando cambio de líder
+        handle_coordinator_notification(station_id, stream, station_addr, subserver_addr).await;
+        return;
+    }
+
+    // Si no es handshake, es un vehículo
+    match bincode::deserialize::<VehicleChargeRequest>(&buf) {
+        Ok(request) => {
+            println!(
+                "[Estación {} Listener]: Request de vehículo recibido",
+                station_id
+            );
+            handle_vehicle_request(stream, pump_addrs, request).await;
+        }
+        Err(e) => {
+            eprintln!(
+                "[Estación {} Listener]: Error al deserializar mensaje: {}",
+                station_id, e
+            );
+        }
+    }
+}
+
+async fn handle_coordinator_notification(
+    station_id: u32,
+    mut stream: TcpStream,
+    station_addr: Addr<Station>,
+    subserver_addr: Arc<TokioRwLock<SocketAddr>>,
+) {
+    let len = match stream.read_u32().await {
+        Ok(l) if l > 0 => l,
+        _ => {
+            eprintln!(
+                "[Estación {} Listener]: Error al leer longitud del mensaje",
+                station_id
+            );
+            return;
+        }
+    };
+
+    let mut buf = vec![0u8; len as usize];
+    if stream.read_exact(&mut buf).await.is_err() {
+        eprintln!("[Estación {} Listener]: Error al leer mensaje", station_id);
+        return;
+    }
+
+    match bincode::deserialize::<SubserverToStationMsg>(&buf) {
+        Ok(SubserverToStationMsg::NewLeader(new_leader)) => {
+            println!(
+                "[Estación {} Listener]: ¡Nuevo líder detectado! ID={}, Addr={}",
+                station_id, new_leader.new_leader_id, new_leader.new_leader_addr
+            );
+
+            // Parsear la nueva dirección
+            match new_leader.new_leader_addr.parse::<SocketAddr>() {
+                Ok(new_addr) => {
+                    println!(
+                        "[Estación {} Listener]: Actualizando líder a {}",
+                        station_id, new_addr
+                    );
+
+                    // Actualizar dirección compartida
+                    *subserver_addr.write().await = new_addr;
+
+                    // Notificar al cerebro
+                    station_addr.do_send(MsgUpdateSubserverAddr { new_addr });
+
+                    println!(
+                        "[Estación {} Listener]: Notificación de nuevo líder procesada",
+                        station_id
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[Estación {} Listener]: Error al parsear dirección: {}",
+                        station_id, e
+                    );
+                }
+            }
+        }
+        _ => {
+            eprintln!(
+                "[Estación {} Listener]: Mensaje inesperado del coordinador",
+                station_id
+            );
+        }
+    }
+
+    // Cerrar la conexión (el coordinador solo vino a notificar)
+    drop(stream);
+}
+
+async fn handle_vehicle_request(
+    mut stream: TcpStream,
+    pump_addrs: Vec<Addr<Pump>>,
+    request: VehicleChargeRequest,
+) {
     if pump_addrs.is_empty() {
         eprintln!("[VehicleConn]: No hay surtidores configurados");
         return;
