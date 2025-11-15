@@ -11,6 +11,7 @@ use crate::utils::types::{CentralServerClientType, SubserverClientType};
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use tokio::sync::oneshot;
 
 #[derive(Message, Serialize, Deserialize)]
@@ -325,6 +326,14 @@ pub struct MsgConnectionLost;
 #[derive(Message)]
 #[rtype(result = "()")]
 pub struct MsgConnectionRestored;
+
+//Oreja (Estación) -> Cerebro (Estación)
+//Cambia la dirección del subservidor líder (reconexión por cambio de líder)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgUpdateSubserverAddr {
+    pub new_addr: SocketAddr,
+}
 
 //Oreja (Subservidor) -> Cerebro (Subservidor)
 //Envuelve el reporte TCP de ventas offline de una Estación.

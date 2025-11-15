@@ -3,7 +3,8 @@ use crate::station::pump::Pump;
 use crate::utils::messages::{
     ActMsgPaymentResponse, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost,
     MsgConnectionRestored, MsgFinalDecision, MsgHandshakeSubserver, MsgPaymentRequest,
-    StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse,
+    MsgUpdateSubserverAddr, StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest,
+    VehicleChargeResponse,
 };
 use crate::utils::types::{OfflineSale, StationCardCache, SubserverClientType};
 use actix::prelude::*;
@@ -11,18 +12,20 @@ use bincode;
 use rand::Rng;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::vec;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
+use tokio::sync::RwLock as TokioRwLock;
 use tokio::time::{sleep, Duration};
 
 const NUM_PUMPS: usize = 4;
 
 pub struct Station {
     id: u32,
-    subserver_addr: SocketAddr,
+    subserver_addr: Arc<TokioRwLock<SocketAddr>>,
     listen_addr: SocketAddr,
     map: HashMap<usize, ProcesoInfo>,
     is_online: bool,
@@ -44,7 +47,7 @@ impl Station {
     ) -> Self {
         Station {
             id,
-            subserver_addr,
+            subserver_addr: Arc::new(TokioRwLock::new(subserver_addr)),
             listen_addr,
             map,
             is_online: false,
@@ -77,7 +80,7 @@ impl Actor for Station {
         let (tx, rx) = mpsc::channel(100);
         self.ear_tx = Some(tx);
         let self_addr = ctx.address();
-        let subserver_addr = self.subserver_addr;
+        let subserver_addr = self.subserver_addr.clone();
         let station_id = self.id;
         actix::spawn(async move {
             launch_station_ear(station_id, self_addr, subserver_addr, rx).await;
@@ -191,16 +194,17 @@ async fn handle_vehicle_connection(mut stream: TcpStream, pump_addrs: Vec<Addr<P
 async fn launch_station_ear(
     station_id: u32,
     cerebro_addr: Addr<Station>,
-    subserver_addr: SocketAddr,
+    subserver_addr: Arc<TokioRwLock<SocketAddr>>,
     mut receiver: Receiver<Vec<u8>>,
 ) {
     loop {
+        let current_addr = *subserver_addr.read().await;
         println!(
             "[Estación {} Oreja]: Intentando conectar a Subservidor en {}...",
-            station_id, subserver_addr
+            station_id, current_addr
         );
 
-        match TcpStream::connect(subserver_addr).await {
+        match TcpStream::connect(current_addr).await {
             Ok(stream) => {
                 println!("[Estación {} Oreja]: Conectado.", station_id);
                 let (mut reader, mut writer) = stream.into_split();
@@ -260,11 +264,31 @@ async fn launch_station_ear(
                                                 "[Estación {} Oreja]: ¡Nuevo líder detectado! ID={}, Addr={}",
                                                 station_id, new_leader.new_leader_id, new_leader.new_leader_addr
                                             );
-                                            // TODO: Implementar reconexión automática al nuevo líder
-                                            // 1. Cerrar conexión actual
-                                            // 2. Conectar a new_leader.new_leader_addr
-                                            // 3. Enviar handshake
-                                            // 4. Actualizar cerebro con nueva conexión
+
+                                            // Parsear la nueva dirección
+                                            match new_leader.new_leader_addr.parse::<SocketAddr>() {
+                                                Ok(new_addr) => {
+                                                    println!(
+                                                        "[Estación {} Oreja]: Reconectando al nuevo líder en {}...",
+                                                        station_id, new_addr
+                                                    );
+
+                                                    // Actualizar dirección
+                                                    *subserver_addr.write().await = new_addr;
+
+                                                    // aca es opcional. lo mando al cerebro por si queremos loguearlo o algo.
+                                                    cerebro_addr.do_send(MsgUpdateSubserverAddr { new_addr });
+
+                                                    // Cerrar conexión actual y salir del loop para reconectar
+                                                    break;
+                                                }
+                                                Err(e) => {
+                                                    println!(
+                                                        "[Estación {} Oreja]: Error al parsear dirección del nuevo líder: {}",
+                                                        station_id, e
+                                                    );
+                                                }
+                                            }
                                         }
                                         Err(e) => {
                                             println!("[Estación {} Oreja]: Mensaje desconocido recibido (Error: {}).", station_id, e);
@@ -409,5 +433,25 @@ impl Handler<MsgConnectionRestored> for Station {
             );
             self.is_online = true;
         }
+    }
+}
+
+impl Handler<MsgUpdateSubserverAddr> for Station {
+    type Result = ();
+
+    fn handle(&mut self, msg: MsgUpdateSubserverAddr, _ctx: &mut Context<Self>) -> Self::Result {
+        let old_addr = self.subserver_addr.clone();
+        let new_addr = msg.new_addr;
+
+        // Actualizar el Arc compartido con la Oreja
+        let subserver_addr = self.subserver_addr.clone();
+        actix::spawn(async move {
+            let old = *old_addr.read().await;
+            *subserver_addr.write().await = new_addr;
+            println!(
+                "[Estación] (Cerebro): Dirección de Subservidor actualizada: {} -> {}",
+                old, new_addr
+            );
+        });
     }
 }
