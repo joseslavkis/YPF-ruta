@@ -36,6 +36,13 @@ pub struct MsgAdminCreateResponse {
     pub message: String,
 }
 
+// Enviado por el Coordinador Regional a la Estación cuando cambia el líder
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MsgNewLeader {
+    pub new_leader_id: u32,
+    pub new_leader_addr: String,
+}
+
 //Enviado por el Vehículo (TCP) a la Estación (Listener)
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct VehicleChargeRequest {
@@ -186,6 +193,7 @@ pub enum StationToSubserverMsg {
 pub enum SubserverToStationMsg {
     PaymentResponse(MsgPaymentResponse),
     SyncAck(MsgSyncAck),
+    NewLeader(MsgNewLeader),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

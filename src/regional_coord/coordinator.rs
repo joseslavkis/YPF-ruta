@@ -7,8 +7,8 @@ use crate::utils::messages::{
     ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation,
     ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest,
     CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeSubserver,
-    MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, SubserverToCentralMsg,
-    SubserverToStationMsg,
+    MsgNewLeader, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg,
+    SubserverToCentralMsg, SubserverToStationMsg,
 };
 use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType};
 use actix::prelude::*;
@@ -198,13 +198,29 @@ impl RegionalCoordinator {
             self.active_stations.len()
         );
 
-        for station_id in self.active_stations.keys() {
+        let my_addr_str = if let Some(my_info) = self.map.get(&self.id) {
+            format!("{}:{}", my_info.ip, my_info.port)
+        } else {
             println!(
-                "[Coord. {}] → Estación {} informada del nuevo líder.",
+                "[Coord. {}] Advertencia: No se pudo obtener mi dirección del mapa.",
+                self.id
+            );
+            return;
+        };
+
+        let new_leader_msg = MsgNewLeader {
+            new_leader_id: self.id as u32,
+            new_leader_addr: my_addr_str,
+        };
+
+        for (station_id, station_conn) in &self.active_stations {
+            println!(
+                "[Coord. {}] → Enviando notificación de nuevo líder a Estación {}",
                 self.id, station_id
             );
-            // Por ahora solo logueamos. En el futuro, podrías enviar un mensaje
-            // a la estación para que actualice su referencia al líder.
+            station_conn.do_send(ActMsgSendToStation(SubserverToStationMsg::NewLeader(
+                new_leader_msg.clone(),
+            )));
         }
     }
 }

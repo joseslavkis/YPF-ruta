@@ -255,6 +255,17 @@ async fn launch_station_ear(
                                             println!("[Estación {} Oreja]: Recibido MsgSyncAck (Handler no implementado)", station_id);
                                             todo!()
                                         }
+                                        Ok(SubserverToStationMsg::NewLeader(new_leader)) => {
+                                            println!(
+                                                "[Estación {} Oreja]: ¡Nuevo líder detectado! ID={}, Addr={}",
+                                                station_id, new_leader.new_leader_id, new_leader.new_leader_addr
+                                            );
+                                            // TODO: Implementar reconexión automática al nuevo líder
+                                            // 1. Cerrar conexión actual
+                                            // 2. Conectar a new_leader.new_leader_addr
+                                            // 3. Enviar handshake
+                                            // 4. Actualizar cerebro con nueva conexión
+                                        }
                                         Err(e) => {
                                             println!("[Estación {} Oreja]: Mensaje desconocido recibido (Error: {}).", station_id, e);
                                         }
