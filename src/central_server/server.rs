@@ -1,20 +1,19 @@
 use crate::central_server::admin_connection::AdminConnection;
-use crate::central_server::subserver_connection::SubserverConnection;
 use crate::config::ProcesoInfo;
 use crate::utils::messages::*;
 use crate::utils::types::*;
 use actix::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
-
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf}};
+use tokio::sync::mpsc::{self, Receiver, Sender};
 pub struct CentralServer {
     id: usize,
     map: HashMap<usize, ProcesoInfo>,
     all_companies: HashMap<usize, CentralCompanyData>,
     all_cards: HashMap<usize, CentralCardData>,
-    active_subservers: HashMap<u32, Addr<SubserverConnection>>,
+    active_subservers: HashMap<u32, Sender<CentralToSubserverMsg>>,
     active_admins: HashMap<u32, Addr<AdminConnection>>,
     locked_resources: HashMap<LockedResource, u32>,
     lock_wait_queue: HashMap<LockedResource, VecDeque<LockRequest>>,
@@ -208,8 +207,13 @@ impl CentralServer {
                 data: card.clone().into(),
             });
 
-            for sub_conn in self.active_subservers.values() {
-                sub_conn.do_send(ActMsgSendToSubserver(update_msg.clone()));
+            for (id, sub_tx) in self.active_subservers.iter() {
+                if sub_tx.try_send(update_msg.clone()).is_err() {
+                    println!(
+                        "[Central {}] Error enviando GlobalCacheUpdate a Subservidor {} (canal lleno)",
+                        self.id, id
+                    );
+                }
             }
         }
     }
@@ -433,8 +437,10 @@ impl CentralServer {
             card_id,
             data: card_data.clone().into(),
         });
-        for sub_conn in self.active_subservers.values() {
-            sub_conn.do_send(ActMsgSendToSubserver(update_msg.clone()));
+        for (id, sub_tx) in self.active_subservers.iter() {
+            if sub_tx.try_send(update_msg.clone()).is_err() {
+                println!("[Central {}] Error enviando GlobalCacheUpdate a Subservidor {} (canal lleno)", self.id, id);
+            }
         }
 
         (true, None)
@@ -509,10 +515,9 @@ impl Handler<ActMsgRegisterSubserver> for CentralServer {
             "[Central {}] Subservidor {} conectado y registrado.",
             self.id, msg.subserver_id
         );
-        self.active_subservers.insert(msg.subserver_id, msg.addr);
+        self.active_subservers.insert(msg.subserver_id, msg.tx);
     }
 }
-
 impl Handler<ActMsgSubserverDisconnected> for CentralServer {
     type Result = ();
     fn handle(
@@ -691,10 +696,10 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
             updated_cache_data: cache_data,
         };
 
-        if let Some(sub_conn) = self.active_subservers.get(&msg.subserver_id) {
-            sub_conn.do_send(ActMsgSendToSubserver(
-                CentralToSubserverMsg::BalanceCheckResponse(response),
-            ));
+        if let Some(sub_tx) = self.active_subservers.get(&msg.subserver_id) {
+            if sub_tx.try_send(CentralToSubserverMsg::BalanceCheckResponse(response)).is_err() {
+                println!("[Central {}] Error enviando BalanceCheckResponse a Subservidor {} (canal lleno)", self.id, msg.subserver_id);
+            }
         } else {
             println!(
                 "[Central {}] Error: No se encontró el subservidor {} para responderle.",
@@ -763,16 +768,25 @@ async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut strea
 
             match handshake.client_type {
                 CentralServerClientType::RegionalCoordinator => {
-                    let conn = SubserverConnection::new(
-                        handshake.id as usize,
-                        stream,
-                        central_addr.clone(),
-                    );
-                    let addr = conn.start();
+                    let subserver_id = handshake.id;
+                    let (tx, rx) = mpsc::channel(100);
+
                     central_addr.do_send(ActMsgRegisterSubserver {
-                        subserver_id: handshake.id,
-                        addr,
+                        subserver_id,
+                        tx,
                     });
+
+                    let (reader, writer) = stream.into_split(); // <-- Dividir stream
+
+                    run_subserver_connection_loop(
+                        subserver_id as usize,
+                        central_addr.clone(),
+                        rx,
+                        reader,
+                        writer,
+                    ).await;
+
+                    central_addr.do_send(ActMsgSubserverDisconnected { subserver_id });
                 }
                 CentralServerClientType::AdminClient => {
                     let conn = AdminConnection::new(handshake.id, stream, central_addr.clone());
@@ -788,4 +802,58 @@ async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut strea
             eprintln!("[Central] Error deserializando handshake: {}", e);
         }
     }
+}
+
+async fn run_subserver_connection_loop(
+    subserver_id: usize,
+    central_addr: Addr<CentralServer>,
+    mut mpsc_rx: Receiver<CentralToSubserverMsg>,
+    mut reader: OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
+) {
+    println!("[SubserverLoop {}] Iniciado.", subserver_id);
+    loop {
+        tokio::select! {
+            Some(msg_to_send) = mpsc_rx.recv() => {
+                if let Ok(payload) = bincode::serialize(&msg_to_send) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        println!("[SubserverLoop {}] Error escribiendo en socket. Desconectando.", subserver_id);
+                        break;
+                    }
+                }
+            }
+
+            read_result = reader.read_u32() => {
+                match read_result {
+                    Ok(len) if len > 0 => {
+                        let mut buf = vec![0u8; len as usize];
+                        if reader.read_exact(&mut buf).await.is_err() {
+                            println!("[SubserverLoop {}] Error leyendo payload. Desconectando.", subserver_id);
+                            break;
+                        }
+
+                        match bincode::deserialize::<SubserverToCentralMsg>(&buf) {
+                            Ok(SubserverToCentralMsg::ReportBulk(msg)) => {
+                                central_addr.do_send(msg);
+                            }
+                            Ok(SubserverToCentralMsg::BalanceCheckQuery(msg)) => {
+                                central_addr.do_send(msg);
+                            }
+                            Ok(SubserverToCentralMsg::Coordinator(msg)) => {
+                                central_addr.do_send(msg);
+                            }
+                            Ok(SubserverToCentralMsg::Handshake(_)) => {}
+                            Err(e) => println!("[SubserverLoop {}] Error deserializando: {}", subserver_id, e),
+                        }
+                    }
+                    _ => {
+                        println!("[SubserverLoop {}] Conexión cerrada por peer.", subserver_id);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    println!("[SubserverLoop {}] Detenido.", subserver_id);
 }

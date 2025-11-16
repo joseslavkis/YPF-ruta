@@ -1,5 +1,4 @@
 use crate::central_server::admin_connection::AdminConnection;
-use crate::central_server::subserver_connection::SubserverConnection;
 use crate::regional_coord::station_connection::StationConnection;
 use crate::station::pump::Pump;
 pub(crate) use crate::utils::types::{
@@ -124,9 +123,8 @@ pub struct ActMsgToAdminDisconnected;
 #[rtype(result = "()")]
 pub struct ActMsgRegisterSubserver {
     pub subserver_id: u32,
-    pub addr: Addr<SubserverConnection>,
+    pub tx: Sender<CentralToSubserverMsg>,
 }
-
 // Oreja (SubserverConnection) --> Cerebro (CentralServer)
 #[derive(Message)]
 #[rtype(result = "()")]
