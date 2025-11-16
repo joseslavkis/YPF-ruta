@@ -1,6 +1,5 @@
 use crate::central_server::admin_connection::AdminConnection;
 use crate::central_server::subserver_connection::SubserverConnection;
-use crate::regional_coord::peer_connection::PeerConnection;
 use crate::regional_coord::station_connection::StationConnection;
 use crate::station::pump::Pump;
 pub(crate) use crate::utils::types::{
@@ -12,6 +11,7 @@ use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 
 #[derive(Message, Serialize, Deserialize)]
@@ -50,6 +50,17 @@ pub struct VehicleChargeRequest {
     pub card_id: usize,
     pub liters: f64,
     pub fuel: Fuel,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum StationListenerClientType {
+    Vehicle,
+    Coordinator(u32),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MsgHandshakeStation {
+    pub client_type: StationListenerClientType,
 }
 
 //Enviado por Estación al Vehículo (TCP)
@@ -341,16 +352,6 @@ pub struct MsgUpdateSubserverAddr {
 #[rtype(result = "MsgSyncAck")] // Devuelve el struct de red
 pub struct ActMsgReportOfflineSale(pub MsgReportOfflineSale);
 
-/// Mensaje que se envía cuando falla el loop de lectura de un PeerConnection
-#[derive(Message)]
-#[rtype(result = "()")]
-pub struct ActMsgReadLoopFailed;
-
-/// Mensaje que se envía cuando se recibe un Pong de un
-/// coordinador peer
-#[derive(Message)]
-#[rtype(result = "()")]
-pub struct ActMsgPongReceived;
 
 //Estacion -> Subservidor (TCP)
 //Petición de validación para una venta online.
@@ -459,13 +460,11 @@ pub struct ActMsgRegisterStation {
     pub addr: Addr<StationConnection>,
 }
 
-//oreja del subserver --> cerebro del subserver
-//un subservidor par se conecta
 #[derive(Message)]
 #[rtype(result = "()")]
 pub struct ActMsgRegisterPeer {
     pub peer_id: u32,
-    pub addr: Addr<PeerConnection>,
+    pub tx: Sender<PeerToPeerMsg>,
 }
 
 #[derive(Message)]

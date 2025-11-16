@@ -1,15 +1,6 @@
 use crate::config::ProcesoInfo;
-use crate::regional_coord::peer_connection::PeerConnection;
 use crate::regional_coord::station_connection::StationConnection;
-use crate::utils::messages::{
-    ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage,
-    ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer,
-    ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation,
-    ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest,
-    CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeSubserver,
-    MsgNewLeader, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg,
-    SubserverToCentralMsg, SubserverToStationMsg,
-};
+use crate::utils::messages::{ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage, ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer, ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation, ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest, CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeStation, MsgHandshakeSubserver, MsgNewLeader, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, StationListenerClientType, SubserverToCentralMsg, SubserverToStationMsg};
 use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType};
 use actix::prelude::*;
 use std::collections::HashMap;
@@ -19,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::time::{interval, Instant};
 
 const BULK_TIMEOUT_SECS: u64 = 10;
 const BULK_MIN_AMOUNT: u64 = 2000;
@@ -32,7 +24,7 @@ pub struct RegionalCoordinator {
     pending_risk_checks: HashMap<(u32, u64), MsgPaymentRequest>,
     leader_id: Option<usize>,
     active_stations: HashMap<u32, Addr<StationConnection>>,
-    active_peers: HashMap<u32, Addr<PeerConnection>>,
+    active_peers: HashMap<u32, Sender<PeerToPeerMsg>>,
     central_conn_tx: Option<Sender<SubserverToCentralMsg>>,
     waiting_for_ok: bool,
 }
@@ -153,13 +145,14 @@ impl RegionalCoordinator {
         self.leader_id = None;
         let mut any_higher = false;
 
-        // Envío mensajes a mis pares con mayor ID
-        for peer_id in self.active_peers.keys() {
+        let msg = PeerToPeerMsg::Election(self.id as u32);
+        for (peer_id, peer_tx) in &self.active_peers {
             if *peer_id > self.id as u32 {
-                if let Some(peer_addr) = self.active_peers.get(peer_id) {
-                    peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Election(self.id as u32)));
+                if peer_tx.try_send(msg.clone()).is_ok() {
                     self.waiting_for_ok = true;
                     any_higher = true;
+                } else {
+                    println!("[Coord. {}] Error enviando Election a peer {} (canal lleno)", self.id, peer_id);
                 }
             }
         }
@@ -180,16 +173,15 @@ impl RegionalCoordinator {
         self.is_leader = true;
         self.leader_id = Some(self.id);
 
-        for peer_id in self.active_peers.keys() {
-            if let Some(peer_conn) = self.active_peers.get(peer_id) {
-                peer_conn.do_send(ActMsgSendToPeer(PeerToPeerMsg::Coordinator(self.id as u32)));
+        let msg = PeerToPeerMsg::Coordinator(self.id as u32);
+        for (peer_id, peer_tx) in &self.active_peers {
+            if peer_tx.try_send(msg.clone()).is_err() {
+                println!("[Coord. {}] Error anunciando liderazgo a peer {} (canal lleno)", self.id, peer_id);
             }
         }
         self.waiting_for_ok = false;
-
         self.notify_stations_new_leader();
     }
-
     /// Notifica a todas las estaciones del mapa que este coordinador es el nuevo líder
     fn notify_stations_new_leader(&self) {
         let my_addr_str = if let Some(my_info) = self.map.get(&self.id) {
@@ -270,9 +262,8 @@ async fn notify_station_new_leader(
     );
 
     // Enviar handshake como subservidor
-    let handshake = MsgHandshakeSubserver {
-        client_type: SubserverClientType::PeerSubserver,
-        id: coord_id as u32,
+    let handshake = MsgHandshakeStation {
+        client_type: StationListenerClientType::Coordinator(coord_id as u32),
     };
 
     let handshake_payload = bincode::serialize(&handshake)
@@ -431,12 +422,20 @@ async fn launch_peer_connector(
                     coord_id, peer_id
                 );
 
-                let conn =
-                    PeerConnection::new(peer_id, coord_id as u32, stream, cerebro_addr.clone());
-                let addr = conn.start();
+                let (tx, rx) = mpsc::channel(100);
+                cerebro_addr.do_send(ActMsgRegisterPeer { peer_id, tx });
 
-                cerebro_addr.do_send(ActMsgRegisterPeer { peer_id, addr });
-                break;
+                let (reader, writer) = stream.into_split();
+
+                run_peer_connection_loop(
+                    coord_id as u32,
+                    peer_id,
+                    cerebro_addr.clone(),
+                    rx,
+                    reader,
+                    writer,
+                )
+                    .await;
             }
             Err(e) => {
                 println!(
@@ -446,7 +445,93 @@ async fn launch_peer_connector(
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
+        cerebro_addr.do_send(ActMsgPeerDisconnected { peer_id });
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
+}
+
+async fn run_peer_connection_loop(
+    my_id: u32,
+    peer_id: u32,
+    coordinator_addr: Addr<RegionalCoordinator>,
+    mut mpsc_rx: Receiver<PeerToPeerMsg>,
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+) {
+    println!("[PeerLoop {} -> {}] Iniciado.", my_id, peer_id);
+    let mut last_pong_received = Instant::now();
+    let mut ping_timer = interval(Duration::from_secs(10));
+    let mut pong_timeout_timer = interval(Duration::from_secs(5));
+
+    loop {
+        tokio::select! {
+            Some(msg_to_send) = mpsc_rx.recv() => {
+                if let Ok(payload) = bincode::serialize(&msg_to_send) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        println!("[PeerLoop {} -> {}] Error escribiendo en socket. Desconectando.", my_id, peer_id);
+                        break;
+                    }
+                }
+            }
+
+            read_result = reader.read_u32() => {
+                match read_result {
+                    Ok(len) if len > 0 => {
+                        let mut buf = vec![0u8; len as usize];
+                        if reader.read_exact(&mut buf).await.is_err() {
+                            println!("[PeerLoop {} -> {}] Error leyendo payload. Desconectando.", my_id, peer_id);
+                            break;
+                        }
+
+                        match bincode::deserialize::<PeerToPeerMsg>(&buf) {
+                            Ok(PeerToPeerMsg::Ping(sender_id)) => {
+                                println!("[PeerLoop {}] Ping recibido de {}", my_id, sender_id);
+                                let pong = PeerToPeerMsg::Pong(my_id);
+                                if let Ok(payload) = bincode::serialize(&pong) {
+                                    let len = payload.len() as u32;
+                                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(PeerToPeerMsg::Pong(_)) => {
+                                println!("[PeerLoop {}] Pong recibido de {}", my_id, peer_id);
+                                last_pong_received = Instant::now();
+                            }
+                            Ok(msg) => {
+                                coordinator_addr.do_send(ActMsgPeerMessage { peer_id, msg });
+                            }
+                            Err(e) => println!("[PeerLoop {} -> {}] Error deserializando: {}", my_id, peer_id, e),
+                        }
+                    }
+                    _ => {
+                        println!("[PeerLoop {} -> {}] Conexión cerrada por peer.", my_id, peer_id);
+                        break;
+                    }
+                }
+            }
+
+            _ = ping_timer.tick() => {
+                let ping = PeerToPeerMsg::Ping(my_id);
+                if let Ok(payload) = bincode::serialize(&ping) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        println!("[PeerLoop {} -> {}] Error enviando Ping. Desconectando.", my_id, peer_id);
+                        break;
+                    }
+                }
+            }
+
+            _ = pong_timeout_timer.tick() => {
+                if last_pong_received.elapsed() > Duration::from_secs(15) {
+                    println!("[PeerLoop {} -> {}] Timeout de Pong. Desconectando.", my_id, peer_id);
+                    break;
+                }
+            }
+        }
+    }
+    println!("[PeerLoop {} -> {}] Detenido.", my_id, peer_id);
 }
 
 async fn launch_central_connector(
@@ -622,17 +707,23 @@ async fn handle_incoming_connection(
             });
         }
         SubserverClientType::PeerSubserver => {
-            let peer_conn = PeerConnection::new(
-                handshake.id,
+            let peer_id = handshake.id;
+            let (tx, rx) = mpsc::channel(100);
+            coordinator_addr.do_send(ActMsgRegisterPeer { peer_id, tx });
+
+            let (reader, writer) = stream.into_split();
+
+            run_peer_connection_loop(
                 coord_id as u32,
-                stream,
+                peer_id,
                 coordinator_addr.clone(),
+                rx,
+                reader,
+                writer,
             )
-            .start();
-            coordinator_addr.do_send(ActMsgRegisterPeer {
-                peer_id: handshake.id,
-                addr: peer_conn,
-            });
+                .await;
+
+            coordinator_addr.do_send(ActMsgPeerDisconnected { peer_id });
         }
     }
 }
@@ -727,7 +818,6 @@ impl Handler<ActMsgRegisterStation> for RegionalCoordinator {
 
 impl Handler<ActMsgRegisterPeer> for RegionalCoordinator {
     type Result = ();
-
     fn handle(&mut self, msg: ActMsgRegisterPeer, ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] (Cerebro): Par subservidor registrado con ID {}",
@@ -735,9 +825,8 @@ impl Handler<ActMsgRegisterPeer> for RegionalCoordinator {
         );
 
         let is_first_peer = self.active_peers.is_empty();
-        self.active_peers.entry(msg.peer_id).or_insert(msg.addr);
+        self.active_peers.entry(msg.peer_id).or_insert(msg.tx);
 
-        // Si es el primer peer que se conecta y aún no tenemos líder, iniciar elección
         if is_first_peer && self.leader_id.is_none() {
             println!(
                 "[Coord. {}] Primer peer conectado → iniciando elección Bully para determinar líder.",
@@ -818,8 +907,10 @@ impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
         match msg.msg {
             PeerToPeerMsg::Election(id) => {
                 if id < self.id as u32 {
-                    if let Some(peer_addr) = self.active_peers.get(&id) {
-                        peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Ok(self.id as u32)));
+                    if let Some(peer_tx) = self.active_peers.get(&id) {
+                        if peer_tx.try_send(PeerToPeerMsg::Ok(self.id as u32)).is_err() {
+                            println!("[Coord. {}] Error enviando OK a peer {} (canal lleno)", self.id, id);
+                        }
                     }
 
                     // Si ya soy líder, reafirmo mi liderazgo enviando Coordinator
@@ -828,10 +919,8 @@ impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
                             "[Coord. {}] Soy líder actual → reafirmando liderazgo a peer {}",
                             self.id, id
                         );
-                        if let Some(peer_addr) = self.active_peers.get(&id) {
-                            peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Coordinator(
-                                self.id as u32,
-                            )));
+                        if let Some(peer_tx) = self.active_peers.get(&id) {
+                            peer_tx.try_send(PeerToPeerMsg::Coordinator(self.id as u32)).ok();
                         }
                         return;
                     }
