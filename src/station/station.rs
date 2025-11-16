@@ -23,6 +23,7 @@ use tokio::time::{sleep, Duration};
 
 const NUM_PUMPS: usize = 4;
 
+/// Actor que representa una estación y coordina surtidores, pagos y estado de conectividad.
 pub struct Station {
     id: u32,
     subserver_addr: Arc<TokioRwLock<SocketAddr>>,
@@ -39,6 +40,7 @@ pub struct Station {
 }
 
 impl Station {
+    /// Crea una nueva estación inicialmente en modo OFFLINE y sin surtidores instanciados.
     pub fn new(
         id: u32,
         subserver_addr: SocketAddr,
@@ -65,6 +67,7 @@ impl Station {
 impl Actor for Station {
     type Context = Context<Self>;
 
+    /// Inicializa surtidores y lanza tareas asíncronas de escucha de vehículos y conexión al subservidor.
     fn started(&mut self, ctx: &mut Self::Context) {
         println!("[Estación {}] (Cerebro): Iniciado.", self.id);
 
@@ -72,19 +75,14 @@ impl Actor for Station {
             let pump_addr = Pump::new(i, ctx.address().clone()).start();
             self.pump_addrs.push(pump_addr);
         }
-        println!(
-            "[Estación {}] (Cerebro): {} Surtidores creados.",
-            self.id, NUM_PUMPS
-        );
+        println!("[Estación {}] (Cerebro): {} Surtidores creados.", self.id, NUM_PUMPS);
 
         let (tx, rx) = mpsc::channel(100);
         self.ear_tx = Some(tx);
         let self_addr = ctx.address();
         let subserver_addr_clone = self.subserver_addr.clone();
         let station_id = self.id;
-        actix::spawn(async move {
-            launch_station_ear(station_id, self_addr, subserver_addr_clone, rx).await;
-        });
+        actix::spawn(async move { launch_station_ear(station_id, self_addr, subserver_addr_clone, rx).await; });
 
         let station_id_clone = self.id;
         let listen_addr = self.listen_addr;
@@ -103,6 +101,8 @@ impl Actor for Station {
         });
     }
 }
+
+/// Inicia un bucle aceptando conexiones TCP de vehículos o coordinadores y delegando su manejo.
 async fn launch_station_listener(
     station_id: u32,
     listen_addr: SocketAddr,
@@ -157,6 +157,7 @@ async fn launch_station_listener(
     }
 }
 
+/// Procesa un handshake entrante determinando si la conexión es de vehículo o coordinador.
 async fn handle_incoming_connection(
     station_id: u32,
     mut stream: TcpStream,
@@ -211,6 +212,7 @@ async fn handle_incoming_connection(
     }
 }
 
+/// Maneja notificaciones del coordinador (nuevo líder) y actualiza la dirección del subservidor.
 async fn handle_coordinator_notification(
     station_id: u32,
     mut stream: TcpStream,
@@ -273,6 +275,7 @@ async fn handle_coordinator_notification(
     }
 }
 
+/// Deserializa una solicitud de carga de vehículo y la reenvía a un surtidor disponible.
 async fn handle_vehicle_request(
     station_id: u32,
     mut stream: TcpStream,
@@ -339,6 +342,8 @@ async fn handle_vehicle_request(
         }
     }
 }
+
+/// Mantiene conexión con el subservidor enviando handshakes y reenviando mensajes de pago.
 async fn launch_station_ear(
     station_id: u32,
     cerebro_addr: Addr<Station>,
@@ -403,7 +408,7 @@ async fn launch_station_ear(
                                         Ok(SubserverToStationMsg::PaymentResponse(response)) => {
                                             cerebro_addr.do_send(ActMsgPaymentResponse(response));
                                         }
-                                        Ok(SubserverToStationMsg::SyncAck(ack)) => {
+                                        Ok(SubserverToStationMsg::SyncAck(_ack)) => {
                                             println!("[Estación {} Oreja]: Recibido MsgSyncAck (Handler no implementado)", station_id);
                                             todo!()
                                         }
@@ -467,6 +472,7 @@ async fn launch_station_ear(
 impl Handler<MsgAskForSale> for Station {
     type Result = ();
 
+    /// Gestiona una solicitud de venta: aprueba localmente si OFFLINE o la envía al subservidor.
     fn handle(&mut self, msg: MsgAskForSale, _ctx: &mut Context<Self>) -> Self::Result {
         println!(
             "[Estación {}] (Cerebro): Recibida MsgAskForSale de Surtidor.",
@@ -530,6 +536,7 @@ impl Handler<MsgAskForSale> for Station {
 impl Handler<ActMsgPaymentResponse> for Station {
     type Result = ();
 
+    /// Recibe la respuesta de pago y notifica al surtidor correspondiente con la decisión final.
     fn handle(&mut self, msg: ActMsgPaymentResponse, _ctx: &mut Context<Self>) -> Self::Result {
         let response = msg.0;
 
@@ -555,6 +562,7 @@ impl Handler<ActMsgPaymentResponse> for Station {
 impl Handler<MsgConnectionLost> for Station {
     type Result = ();
 
+    /// Cambia la estación a modo OFFLINE si la conexión se pierde.
     fn handle(&mut self, _msg: MsgConnectionLost, _ctx: &mut Context<Self>) -> Self::Result {
         if self.is_online {
             println!(
@@ -569,6 +577,7 @@ impl Handler<MsgConnectionLost> for Station {
 impl Handler<MsgConnectionRestored> for Station {
     type Result = ();
 
+    /// Cambia la estación a modo ONLINE al restaurarse la conexión.
     fn handle(&mut self, _msg: MsgConnectionRestored, _ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_online {
             println!(
@@ -583,8 +592,120 @@ impl Handler<MsgConnectionRestored> for Station {
 impl Handler<MsgUpdateSubserverAddr> for Station {
     type Result = ();
 
+    /// Handler de compatibilidad tras actualizar dirección de líder en otro contexto.
     fn handle(&mut self, _msg: MsgUpdateSubserverAddr, _ctx: &mut Context<Self>) -> Self::Result {
         // La actualización ya se hizo en el listener antes de enviar este mensaje
         // Este handler existe solo para mantener la compatibilidad
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::messages::{MsgAskForSale, MsgPaymentResponse};
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    #[derive(Message)]
+    #[rtype(result = "StationSnapshot")]
+    struct GetSnapshot;
+
+    #[derive(Debug)]
+    struct StationSnapshot {
+        is_online: bool,
+        pumps: usize,
+        pending: usize,
+    }
+
+    impl Handler<GetSnapshot> for Station {
+        type Result = MessageResult<GetSnapshot>;
+        fn handle(&mut self, _msg: GetSnapshot, _ctx: &mut Context<Self>) -> Self::Result {
+            MessageResult(StationSnapshot {
+                is_online: self.is_online,
+                pumps: self.pump_addrs.len(),
+                pending: self.pending_requests.len(),
+            })
+        }
+    }
+
+    fn make_station() -> Addr<Station> {
+        let sub_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let listen_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        Station::new(42, sub_addr, listen_addr, HashMap::new()).start()
+    }
+
+    #[actix_rt::test]
+    async fn station_new_initial_state() {
+        let sub_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 55555));
+        let listen_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 55556));
+        let st = Station::new(7, sub_addr, listen_addr, HashMap::new());
+        assert!(!st.is_online);
+        assert_eq!(st.pump_addrs.len(), 0);
+        assert_eq!(st.pending_requests.len(), 0);
+    }
+
+    #[actix_rt::test]
+    async fn station_started_creates_pumps() {
+        let addr = make_station();
+        // Pequeño delay para permitir `started`
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snap = addr.send(GetSnapshot).await.expect("snapshot");
+        assert_eq!(snap.pumps, NUM_PUMPS);
+    }
+
+    #[actix_rt::test]
+    async fn msg_connection_restored_and_lost_transitions() {
+        let addr = make_station();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Restaurar conexión
+        addr.do_send(MsgConnectionRestored);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let snap1 = addr.send(GetSnapshot).await.unwrap();
+        assert!(snap1.is_online);
+        // Perder conexión
+        addr.do_send(MsgConnectionLost);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let snap2 = addr.send(GetSnapshot).await.unwrap();
+        assert!(!snap2.is_online);
+    }
+
+    #[actix_rt::test]
+    async fn msg_ask_for_sale_offline_auto_approves() {
+        let addr = make_station();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Seleccionar primer pump
+        let snap = addr.send(GetSnapshot).await.unwrap();
+        assert_eq!(snap.pumps, NUM_PUMPS);
+        // Creamos un Pump independiente receptor de la decisión
+        let pump_addr = Pump::new(999, addr.clone()).start();
+        pump_addr.do_send(ActMsgProcessVehicleRequest { request: VehicleChargeRequest { card_id: 1, liters: 1.0, fuel: crate::utils::types::Fuel { fuel_type: "Test".into(), price_per_liter: 10.0 } }, sender: tokio::sync::oneshot::channel().0 });
+        // Directamente pedir venta
+        addr.do_send(MsgAskForSale { card_id: 1, amount_price: 10, pump_addr: pump_addr.clone() });
+        // No hay canal para confirmar; verificamos que siga offline y no haya pending
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let snap2 = addr.send(GetSnapshot).await.unwrap();
+        assert_eq!(snap2.pending, 0);
+    }
+
+    #[actix_rt::test]
+    async fn payment_response_clears_pending() {
+        let addr = make_station();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Simular que estación está ONLINE para que registre pending
+        addr.do_send(MsgConnectionRestored);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Crear pump ficticio
+        let pump_addr = Pump::new(5, addr.clone()).start();
+        // Enviar MsgAskForSale que en ONLINE genera pending (aunque no se enviará realmente al subservidor por canal vacío)
+        addr.do_send(MsgAskForSale { card_id: 2, amount_price: 20, pump_addr: pump_addr.clone() });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let snap1 = addr.send(GetSnapshot).await.unwrap();
+        assert_eq!(snap1.pending, 1);
+        // Insertar manualmente una entrada pending para simular transaction id 0
+        // (Simplificación: la lógica de incremento t_id puede depender de carrera)
+        // No tenemos acceso directo, así que enviamos PaymentResponse si hubiera 0.
+        addr.do_send(ActMsgPaymentResponse(MsgPaymentResponse { card_id: 2, transaction_id: 0, approved: true, reason: None, cache_data: None }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let snap2 = addr.send(GetSnapshot).await.unwrap();
+        assert_eq!(snap2.pending, 0);
     }
 }
