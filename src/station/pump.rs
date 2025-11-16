@@ -134,7 +134,7 @@ impl Handler<MsgFinalDecision> for Pump {
         };
 
         if let (Some(sender), Some(response)) = (sender, response) {
-            if sender.send(response).is_err(){
+            if sender.send(response).is_err() {
                 println!(
                     "[Surtidor {}]: Error: Tarea de red (Vehículo) dejó de esperar la respuesta.",
                     self.id

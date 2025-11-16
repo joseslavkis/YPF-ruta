@@ -1,13 +1,13 @@
 use crate::config::ProcesoInfo;
-use crate::regional_coord::peer_connection::PeerConnection;
-use crate::regional_coord::station_connection::StationConnection;
 use crate::utils::messages::{
-    ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage,
-    ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer,
-    ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation,
+    ActMsgAddRetries, ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected,
+    ActMsgCentralMessage, ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage,
+    ActMsgRegisterFailedNotifications, ActMsgRegisterPeer, ActMsgRegisterStation,
+    ActMsgRetryNotifyStations, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation,
     ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest,
-    CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeSubserver,
-    MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, SubserverToCentralMsg,
+    CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeStation,
+    MsgHandshakeSubserver, MsgNewLeader, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk,
+    PeerToPeerMsg, StationListenerClientType, StationToSubserverMsg, SubserverToCentralMsg,
     SubserverToStationMsg,
 };
 use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType};
@@ -19,9 +19,45 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::time::{interval, Instant};
 
 const BULK_TIMEOUT_SECS: u64 = 10;
 const BULK_MIN_AMOUNT: u64 = 2000;
+
+/// Información de reintentos para notificar a una estación sobre cambio de líder
+#[derive(Debug, Clone)]
+pub struct StationNotificationRetry {
+    pub station_id: usize,
+    pub station_addr: SocketAddr,
+    pub retry_count: u32,
+    pub last_attempt: Instant,
+}
+
+impl StationNotificationRetry {
+    fn new(station_id: usize, station_addr: SocketAddr) -> Self {
+        Self {
+            station_id,
+            station_addr,
+            retry_count: 0,
+            last_attempt: Instant::now(),
+        }
+    }
+
+    fn next_delay(&self) -> Duration {
+        match self.retry_count {
+            0 => Duration::from_secs(5),
+            1 => Duration::from_secs(10),
+            2 => Duration::from_secs(20),
+            3 => Duration::from_secs(30),
+            _ => Duration::from_secs(60), // A partir del 4to intento, cada minuto
+        }
+    }
+
+    /// Verifica si es momento de reintentar
+    fn should_retry(&self) -> bool {
+        self.last_attempt.elapsed() >= self.next_delay()
+    }
+}
 
 pub struct RegionalCoordinator {
     id: usize,
@@ -31,10 +67,11 @@ pub struct RegionalCoordinator {
     is_leader: bool,
     pending_risk_checks: HashMap<(u32, u64), MsgPaymentRequest>,
     leader_id: Option<usize>,
-    active_stations: HashMap<u32, Addr<StationConnection>>,
-    active_peers: HashMap<u32, Addr<PeerConnection>>,
+    active_stations: HashMap<u32, Sender<SubserverToStationMsg>>,
+    active_peers: HashMap<u32, Sender<PeerToPeerMsg>>,
     central_conn_tx: Option<Sender<SubserverToCentralMsg>>,
     waiting_for_ok: bool,
+    pending_station_notifications: Vec<StationNotificationRetry>,
 }
 
 impl RegionalCoordinator {
@@ -68,6 +105,7 @@ impl RegionalCoordinator {
             active_peers: HashMap::new(),
             central_conn_tx: None,
             waiting_for_ok: false,
+            pending_station_notifications: Vec::new(),
         })
     }
 
@@ -153,13 +191,17 @@ impl RegionalCoordinator {
         self.leader_id = None;
         let mut any_higher = false;
 
-        // Envío mensajes a mis pares con mayor ID
-        for peer_id in self.active_peers.keys() {
+        let msg = PeerToPeerMsg::Election(self.id as u32);
+        for (peer_id, peer_tx) in &self.active_peers {
             if *peer_id > self.id as u32 {
-                if let Some(peer_addr) = self.active_peers.get(peer_id) {
-                    peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Election(self.id as u32)));
+                if peer_tx.try_send(msg.clone()).is_ok() {
                     self.waiting_for_ok = true;
                     any_higher = true;
+                } else {
+                    println!(
+                        "[Coord. {}] Error enviando Election a peer {} (canal lleno)",
+                        self.id, peer_id
+                    );
                 }
             }
         }
@@ -170,28 +212,160 @@ impl RegionalCoordinator {
             });
         } else {
             // No había pares con ID mayor
-            self.become_leader();
+            self.become_leader(ctx);
         }
     }
 
     /// Función llamada cuando el coordinador se convierte en líder
-    fn become_leader(&mut self) {
-        println!(
-            "[Coord. {}] No se recibieron OKs → me convierto en líder.",
-            self.id
-        );
+    fn become_leader(&mut self, ctx: &mut Context<Self>) {
+        println!("[Coord. {}] ¡Me convierto en LÍDER! Anunciando...", self.id);
         self.is_leader = true;
         self.leader_id = Some(self.id);
 
-        for peer_id in self.active_peers.keys() {
-            if *peer_id != self.id as u32 {
-                if let Some(peer_addr) = self.active_peers.get(peer_id) {
-                    peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Coordinator(self.id as u32)));
-                }
+        let msg = PeerToPeerMsg::Coordinator(self.id as u32);
+        for (peer_id, peer_tx) in &self.active_peers {
+            if peer_tx.try_send(msg.clone()).is_err() {
+                println!(
+                    "[Coord. {}] Error anunciando liderazgo a peer {} (canal lleno)",
+                    self.id, peer_id
+                );
             }
         }
         self.waiting_for_ok = false;
+        self.notify_stations_new_leader(ctx);
     }
+
+    /// Notifica a todas las estaciones del mapa que este coordinador es el nuevo líder
+    fn notify_stations_new_leader(&mut self, ctx: &mut Context<Self>) {
+        let my_addr_str = if let Some(my_info) = self.map.get(&self.id) {
+            format!("{}:{}", my_info.ip, my_info.port)
+        } else {
+            println!(
+                "[Coord. {}] Advertencia: No se pudo obtener mi dirección del mapa.",
+                self.id
+            );
+            return;
+        };
+
+        let new_leader_msg = MsgNewLeader {
+            new_leader_id: self.id as u32,
+            new_leader_addr: my_addr_str.clone(),
+        };
+
+        // Buscar todas las estaciones en el mapa e intentar notificarlas activamente
+        let stations_in_map: Vec<(usize, SocketAddr)> = self
+            .map
+            .iter()
+            .filter(|(_, info)| info.role == "station")
+            .filter_map(|(id, info)| {
+                format!("{}:{}", info.ip, info.port)
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .map(|addr| (*id, addr))
+            })
+            .collect();
+
+        if stations_in_map.is_empty() {
+            println!(
+                "[Coord. {}] No hay estaciones en el mapa para notificar.",
+                self.id
+            );
+            return;
+        }
+
+        println!(
+            "[Coord. {}] Intentando notificar activamente a {} estaciones del mapa...",
+            self.id,
+            stations_in_map.len()
+        );
+
+        // Lanzar tarea asíncrona para notificar a todas las estaciones del mapa
+        let coord_id = self.id;
+        let msg = new_leader_msg.clone();
+        let self_addr = ctx.address();
+
+        actix::spawn(async move {
+            let mut failed_stations = Vec::new();
+
+            for (station_id, station_addr) in stations_in_map {
+                if let Err(e) =
+                    notify_station_new_leader(coord_id, station_id, station_addr, msg.clone()).await
+                {
+                    println!(
+                        "[Coord. {}] No se pudo notificar a Estación {}: {}. Se agregará para reintentos.",
+                        coord_id, station_id, e
+                    );
+                    failed_stations.push((station_id, station_addr));
+                }
+            }
+
+            // Si hay estaciones que fallaron, registrarlas para reintento
+            if !failed_stations.is_empty() {
+                self_addr.do_send(ActMsgRegisterFailedNotifications { failed_stations });
+            }
+        });
+    }
+}
+
+/// Función auxiliar para notificar a una estación específica sobre el nuevo líder
+async fn notify_station_new_leader(
+    coord_id: usize,
+    station_id: usize,
+    station_addr: SocketAddr,
+    msg: MsgNewLeader,
+) -> Result<(), String> {
+    // Intentar conectarse a la estación
+    let mut stream = TcpStream::connect(station_addr)
+        .await
+        .map_err(|e| format!("Error al conectar: {}", e))?;
+
+    println!(
+        "[Coord. {}] → Conectado a Estación {} en {} para notificar nuevo líder",
+        coord_id, station_id, station_addr
+    );
+
+    // Enviar handshake como subservidor
+    let handshake = MsgHandshakeStation {
+        client_type: StationListenerClientType::Coordinator(coord_id as u32),
+    };
+
+    let handshake_payload = bincode::serialize(&handshake)
+        .map_err(|e| format!("Error al serializar handshake: {}", e))?;
+
+    let len = handshake_payload.len() as u32;
+    stream
+        .write_u32(len)
+        .await
+        .map_err(|e| format!("Error al enviar handshake length: {}", e))?;
+    stream
+        .write_all(&handshake_payload)
+        .await
+        .map_err(|e| format!("Error al enviar handshake: {}", e))?;
+
+    // Enviar mensaje NewLeader
+    let new_leader_wrapped = SubserverToStationMsg::NewLeader(msg);
+    let payload = bincode::serialize(&new_leader_wrapped)
+        .map_err(|e| format!("Error al serializar mensaje: {}", e))?;
+
+    let len = payload.len() as u32;
+    stream
+        .write_u32(len)
+        .await
+        .map_err(|e| format!("Error al enviar mensaje length: {}", e))?;
+    stream
+        .write_all(&payload)
+        .await
+        .map_err(|e| format!("Error al enviar mensaje: {}", e))?;
+
+    println!(
+        "[Coord. {}] ✓ Notificación enviada a Estación {}",
+        coord_id, station_id
+    );
+
+    // Cerrar conexión (la estación se reconectará)
+    drop(stream);
+
+    Ok(())
 }
 
 impl Actor for RegionalCoordinator {
@@ -311,11 +485,20 @@ async fn launch_peer_connector(
                     coord_id, peer_id
                 );
 
-                let conn = PeerConnection::new(peer_id, coord_id as u32, stream, cerebro_addr.clone());
-                let addr = conn.start();
+                let (tx, rx) = mpsc::channel(100);
+                cerebro_addr.do_send(ActMsgRegisterPeer { peer_id, tx });
 
-                cerebro_addr.do_send(ActMsgRegisterPeer { peer_id, addr });
-                break;
+                let (reader, writer) = stream.into_split();
+
+                run_peer_connection_loop(
+                    coord_id as u32,
+                    peer_id,
+                    cerebro_addr.clone(),
+                    rx,
+                    reader,
+                    writer,
+                )
+                .await;
             }
             Err(e) => {
                 println!(
@@ -325,7 +508,93 @@ async fn launch_peer_connector(
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
+        cerebro_addr.do_send(ActMsgPeerDisconnected { peer_id });
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
+}
+
+async fn run_peer_connection_loop(
+    my_id: u32,
+    peer_id: u32,
+    coordinator_addr: Addr<RegionalCoordinator>,
+    mut mpsc_rx: Receiver<PeerToPeerMsg>,
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+) {
+    println!("[PeerLoop {} -> {}] Iniciado.", my_id, peer_id);
+    let mut last_pong_received = Instant::now();
+    let mut ping_timer = interval(Duration::from_secs(10));
+    let mut pong_timeout_timer = interval(Duration::from_secs(5));
+
+    loop {
+        tokio::select! {
+            Some(msg_to_send) = mpsc_rx.recv() => {
+                if let Ok(payload) = bincode::serialize(&msg_to_send) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        println!("[PeerLoop {} -> {}] Error escribiendo en socket. Desconectando.", my_id, peer_id);
+                        break;
+                    }
+                }
+            }
+
+            read_result = reader.read_u32() => {
+                match read_result {
+                    Ok(len) if len > 0 => {
+                        let mut buf = vec![0u8; len as usize];
+                        if reader.read_exact(&mut buf).await.is_err() {
+                            println!("[PeerLoop {} -> {}] Error leyendo payload. Desconectando.", my_id, peer_id);
+                            break;
+                        }
+
+                        match bincode::deserialize::<PeerToPeerMsg>(&buf) {
+                            Ok(PeerToPeerMsg::Ping(sender_id)) => {
+                                println!("[PeerLoop {}] Ping recibido de {}", my_id, sender_id);
+                                let pong = PeerToPeerMsg::Pong(my_id);
+                                if let Ok(payload) = bincode::serialize(&pong) {
+                                    let len = payload.len() as u32;
+                                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(PeerToPeerMsg::Pong(_)) => {
+                                println!("[PeerLoop {}] Pong recibido de {}", my_id, peer_id);
+                                last_pong_received = Instant::now();
+                            }
+                            Ok(msg) => {
+                                coordinator_addr.do_send(ActMsgPeerMessage { peer_id, msg });
+                            }
+                            Err(e) => println!("[PeerLoop {} -> {}] Error deserializando: {}", my_id, peer_id, e),
+                        }
+                    }
+                    _ => {
+                        println!("[PeerLoop {} -> {}] Conexión cerrada por peer.", my_id, peer_id);
+                        break;
+                    }
+                }
+            }
+
+            _ = ping_timer.tick() => {
+                let ping = PeerToPeerMsg::Ping(my_id);
+                if let Ok(payload) = bincode::serialize(&ping) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        println!("[PeerLoop {} -> {}] Error enviando Ping. Desconectando.", my_id, peer_id);
+                        break;
+                    }
+                }
+            }
+
+            _ = pong_timeout_timer.tick() => {
+                if last_pong_received.elapsed() > Duration::from_secs(15) {
+                    println!("[PeerLoop {} -> {}] Timeout de Pong. Desconectando.", my_id, peer_id);
+                    break;
+                }
+            }
+        }
+    }
+    println!("[PeerLoop {} -> {}] Detenido.", my_id, peer_id);
 }
 
 async fn launch_central_connector(
@@ -450,7 +719,7 @@ async fn launch_unified_server(
         }
     }
 }
-
+/// func que maneja una conexión entrante, leyendo el handshake y despachando al handler adecuado
 async fn handle_incoming_connection(
     coord_id: usize,
     coordinator_addr: Addr<RegionalCoordinator>,
@@ -493,22 +762,96 @@ async fn handle_incoming_connection(
 
     match handshake.client_type {
         SubserverClientType::Station => {
-            let station_conn =
-                StationConnection::new(handshake.id, stream, coordinator_addr.clone()).start();
-            coordinator_addr.do_send(ActMsgRegisterStation {
-                station_id: handshake.id,
-                addr: station_conn,
-            });
+            let station_id = handshake.id;
+            let (tx, rx) = mpsc::channel(100);
+
+            coordinator_addr.do_send(ActMsgRegisterStation { station_id, tx });
+
+            let (reader, writer) = stream.into_split();
+
+            run_station_connection_loop(station_id, coordinator_addr.clone(), rx, reader, writer)
+                .await;
+
+            coordinator_addr.do_send(ActMsgStationDisconnected { station_id });
         }
         SubserverClientType::PeerSubserver => {
-            let peer_conn =
-                PeerConnection::new(handshake.id, coord_id as u32, stream, coordinator_addr.clone()).start();
-            coordinator_addr.do_send(ActMsgRegisterPeer {
-                peer_id: handshake.id,
-                addr: peer_conn,
-            });
+            let peer_id = handshake.id;
+            let (tx, rx) = mpsc::channel(100);
+            coordinator_addr.do_send(ActMsgRegisterPeer { peer_id, tx });
+
+            let (reader, writer) = stream.into_split();
+
+            run_peer_connection_loop(
+                coord_id as u32,
+                peer_id,
+                coordinator_addr.clone(),
+                rx,
+                reader,
+                writer,
+            )
+            .await;
+
+            coordinator_addr.do_send(ActMsgPeerDisconnected { peer_id });
         }
     }
+}
+/// func que maneja el loop de conexión con una estación
+async fn run_station_connection_loop(
+    station_id: u32,
+    coordinator_addr: Addr<RegionalCoordinator>,
+    mut mpsc_rx: Receiver<SubserverToStationMsg>,
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+) {
+    println!("[StationLoop {}] Iniciado.", station_id);
+    loop {
+        tokio::select! {
+            //mensajes del Cerebro (Coord) -> Socket de estación
+            Some(msg_to_send) = mpsc_rx.recv() => {
+                if let Ok(payload) = bincode::serialize(&msg_to_send) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        println!("[StationLoop {}] Error escribiendo en socket. Desconectando.", station_id);
+                        break;
+                    }
+                }
+            }
+
+            //Mensajes del Socket --> Cerebro (Coord)
+            read_result = reader.read_u32() => {
+                 match read_result {
+                    Ok(len) if len > 0 => {
+                        let mut buf = vec![0u8; len as usize];
+                        if reader.read_exact(&mut buf).await.is_err() {
+                            println!("[StationLoop {}] Error leyendo payload. Desconectando.", station_id);
+                            break;
+                        }
+
+                        match bincode::deserialize::<StationToSubserverMsg>(&buf) {
+                            Ok(StationToSubserverMsg::PaymentRequest(req)) => {
+                                coordinator_addr.do_send(ActMsgStationPaymentRequest {
+                                    station_id,
+                                    request: req,
+                                });
+                            }
+                            Ok(StationToSubserverMsg::ReportOfflineSale(report)) => {
+                                coordinator_addr.do_send(ActMsgStationOfflineSale {
+                                    station_id,
+                                    sale: report.sale,
+                                });
+                            }
+                            Err(e) => println!("[StationLoop {}] Error deserializando: {}", station_id, e),
+                        }
+                    }
+                    _ => {
+                        println!("[StationLoop {}] Conexión cerrada por estación.", station_id);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    println!("[StationLoop {}] Detenido.", station_id);
 }
 
 async fn handle_outgoing(
@@ -589,25 +932,37 @@ async fn handle_incoming(
 
 impl Handler<ActMsgRegisterStation> for RegionalCoordinator {
     type Result = ();
-
     fn handle(&mut self, msg: ActMsgRegisterStation, _ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] (Cerebro): Estación registrada con ID {}",
             self.id, msg.station_id
         );
-        self.active_stations.insert(msg.station_id, msg.addr);
+        self.active_stations.insert(msg.station_id, msg.tx);
     }
 }
 
 impl Handler<ActMsgRegisterPeer> for RegionalCoordinator {
     type Result = ();
-
-    fn handle(&mut self, msg: ActMsgRegisterPeer, _ctx: &mut Context<Self>) {
+    fn handle(&mut self, msg: ActMsgRegisterPeer, ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] (Cerebro): Par subservidor registrado con ID {}",
             self.id, msg.peer_id
         );
-        self.active_peers.entry(msg.peer_id).or_insert(msg.addr);
+
+        let is_first_peer = self.active_peers.is_empty();
+        self.active_peers.entry(msg.peer_id).or_insert(msg.tx);
+
+        if is_first_peer && self.leader_id.is_none() {
+            println!(
+                "[Coord. {}] Primer peer conectado → iniciando elección Bully para determinar líder.",
+                self.id
+            );
+            ctx.run_later(Duration::from_millis(100), |act, ctx| {
+                if act.leader_id.is_none() {
+                    act.start_election(ctx);
+                }
+            });
+        }
     }
 }
 
@@ -677,10 +1032,26 @@ impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
         match msg.msg {
             PeerToPeerMsg::Election(id) => {
                 if id < self.id as u32 {
-                    if let Some(peer_addr) = self.active_peers.get(&id) {
-                        peer_addr.do_send(ActMsgSendToPeer(PeerToPeerMsg::Ok(self.id as u32)));
+                    if let Some(peer_tx) = self.active_peers.get(&id) {
+                        if peer_tx.try_send(PeerToPeerMsg::Ok(self.id as u32)).is_err() {
+                            println!(
+                                "[Coord. {}] Error enviando OK a peer {} (canal lleno)",
+                                self.id, id
+                            );
+                        }
                     }
+
+                    // Si ya soy líder, reafirmo mi liderazgo enviando Coordinator
                     if self.is_leader {
+                        println!(
+                            "[Coord. {}] Soy líder actual → reafirmando liderazgo a peer {}",
+                            self.id, id
+                        );
+                        if let Some(peer_tx) = self.active_peers.get(&id) {
+                            peer_tx
+                                .try_send(PeerToPeerMsg::Coordinator(self.id as u32))
+                                .ok();
+                        }
                         return;
                     }
                 }
@@ -713,9 +1084,9 @@ impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
 impl Handler<ActMsgElectionTimeout> for RegionalCoordinator {
     type Result = ();
 
-    fn handle(&mut self, _msg: ActMsgElectionTimeout, _ctx: &mut Context<Self>) {
+    fn handle(&mut self, _msg: ActMsgElectionTimeout, ctx: &mut Context<Self>) {
         if self.waiting_for_ok {
-            self.become_leader();
+            self.become_leader(ctx);
         } else {
             println!("[Coord. {}] (Cerebro): Timeout de elección recibido, pero no estaba esperando OKs.", self.id);
         }
@@ -738,7 +1109,7 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
 
         if let Some(card_cache) = self.card_cache.get_mut(&req.card_id) {
             let estimated_spent = card_cache.last_known_global_spent + req.amount_price;
-
+            println!("GASTO ESTIMADO: {}", estimated_spent);
             if estimated_spent < card_cache.soft_limit_price {
                 println!(
                     "[Coord. {}] (Cerebro): Aprobado localmente (Zona Segura).",
@@ -761,12 +1132,41 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
                 };
 
                 if let Some(station_conn) = self.active_stations.get(&msg.station_id) {
-                    station_conn.do_send(ActMsgSendToStation(
-                        SubserverToStationMsg::PaymentResponse(response),
-                    ));
+                    if station_conn
+                        .try_send(SubserverToStationMsg::PaymentResponse(response))
+                        .is_err()
+                    {
+                        println!("[Coord. {}] Error enviando PaymentResponse a Estación {} (canal lleno)", self.id, msg.station_id);
+                    }
                 }
 
                 self.send_bulk_if_needed(false);
+                return;
+            } else if estimated_spent > card_cache.hard_limit_price {
+                println!(
+                    "[Coord. {}] (Cerebro): Rechazado localmente (Hard Limit Excedido).",
+                    self.id
+                );
+
+                let response = MsgPaymentResponse {
+                    transaction_id: req.transaction_id,
+                    card_id: req.card_id,
+                    approved: false,
+                    reason: Some(format!(
+                        "Hard Limit Excedido ({} > {})",
+                        estimated_spent, card_cache.hard_limit_price
+                    )),
+                    cache_data: None,
+                };
+
+                if let Some(station_conn) = self.active_stations.get(&msg.station_id) {
+                    if station_conn
+                        .try_send(SubserverToStationMsg::PaymentResponse(response))
+                        .is_err()
+                    {
+                        println!("[Coord. {}] Error enviando PaymentResponse (Rechazo) a Estación {} (canal lleno)", self.id, msg.station_id);
+                    }
+                }
                 return;
             }
         }
@@ -810,7 +1210,7 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                     self.card_cache.insert(resp.card_id, cache_data.clone());
                 }
 
-                if let Some(station_conn) = self.active_stations.get(&resp.station_id) {
+                if let Some(station_tx) = self.active_stations.get(&resp.station_id) {
                     self.pending_risk_checks
                         .remove(&(resp.station_id, resp.transaction_id));
 
@@ -822,9 +1222,12 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                         cache_data: resp.updated_cache_data.map(|fd| fd.into()),
                     };
 
-                    station_conn.do_send(ActMsgSendToStation(
-                        SubserverToStationMsg::PaymentResponse(station_response),
-                    ));
+                    if station_tx
+                        .try_send(SubserverToStationMsg::PaymentResponse(station_response))
+                        .is_err()
+                    {
+                        println!("[Coord. {}] Error enviando PaymentResponse a Estación {} (canal lleno)", self.id, resp.station_id);
+                    }
                 }
             }
 
@@ -856,6 +1259,171 @@ impl Handler<ActMsgBulkTimeout> for RegionalCoordinator {
             self.id
         );
         self.send_bulk_if_needed(true);
+    }
+}
+
+impl Handler<ActMsgRegisterFailedNotifications> for RegionalCoordinator {
+    type Result = ();
+
+    fn handle(
+        &mut self,
+        msg: ActMsgRegisterFailedNotifications,
+        ctx: &mut Context<Self>,
+    ) -> Self::Result {
+        println!(
+            "[Coord. {}] Registrando {} estaciones fallidas para reintentos",
+            self.id,
+            msg.failed_stations.len()
+        );
+
+        for (station_id, station_addr) in msg.failed_stations {
+            self.pending_station_notifications
+                .push(StationNotificationRetry::new(station_id, station_addr));
+        }
+
+        // Programar el primer reintento en 5 segundos
+        if !self.pending_station_notifications.is_empty() {
+            ctx.run_later(Duration::from_secs(5), |_, ctx| {
+                ctx.address().do_send(ActMsgRetryNotifyStations);
+            });
+        }
+    }
+}
+
+impl Handler<ActMsgRetryNotifyStations> for RegionalCoordinator {
+    type Result = ();
+
+    fn handle(&mut self, _msg: ActMsgRetryNotifyStations, ctx: &mut Context<Self>) -> Self::Result {
+        if !self.is_leader {
+            // Si ya no somos líder, limpiar la lista
+            println!(
+                "[Coord. {}] Ya no soy líder. Limpiando {} notificaciones pendientes.",
+                self.id,
+                self.pending_station_notifications.len()
+            );
+            self.pending_station_notifications.clear();
+            return;
+        }
+
+        if self.pending_station_notifications.is_empty() {
+            return;
+        }
+
+        // Obtener info del nuevo líder
+        let my_addr_str = if let Some(my_info) = self.map.get(&self.id) {
+            format!("{}:{}", my_info.ip, my_info.port)
+        } else {
+            println!(
+                "[Coord. {}] Error: no se pudo obtener mi dirección",
+                self.id
+            );
+            return;
+        };
+
+        let new_leader_msg = MsgNewLeader {
+            new_leader_id: self.id as u32,
+            new_leader_addr: my_addr_str,
+        };
+
+        // Filtrar estaciones que están listas para reintento
+        let mut to_retry = Vec::new();
+        let mut still_pending = Vec::new();
+
+        for retry_info in self.pending_station_notifications.drain(..) {
+            if retry_info.should_retry() {
+                to_retry.push(retry_info);
+            } else {
+                still_pending.push(retry_info);
+            }
+        }
+
+        // Restaurar las que aún no es tiempo de reintentar
+        self.pending_station_notifications = still_pending;
+
+        if to_retry.is_empty() {
+            // Programar próximo chequeo en 1 segundo
+            if !self.pending_station_notifications.is_empty() {
+                ctx.run_later(Duration::from_secs(1), |_, ctx| {
+                    ctx.address().do_send(ActMsgRetryNotifyStations);
+                });
+            }
+            return;
+        }
+
+        // Solo loguear cuando realmente vamos a reintentar
+        println!(
+            "[Coord. {}] Reintentando notificar a {} estaciones ahora...",
+            self.id,
+            to_retry.len()
+        );
+
+        // Reintentar notificaciones
+        let coord_id = self.id;
+        let self_addr = ctx.address();
+
+        actix::spawn(async move {
+            let mut updated_retries = Vec::new();
+
+            for mut retry_info in to_retry {
+                println!(
+                    "[Coord. {}] Reintento #{} para Estación {} (delay: {:?})",
+                    coord_id,
+                    retry_info.retry_count + 1,
+                    retry_info.station_id,
+                    retry_info.next_delay()
+                );
+
+                match notify_station_new_leader(
+                    coord_id,
+                    retry_info.station_id,
+                    retry_info.station_addr,
+                    new_leader_msg.clone(),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        println!(
+                            "[Coord. {}] ✓ Estación {} notificada exitosamente en reintento #{}",
+                            coord_id,
+                            retry_info.station_id,
+                            retry_info.retry_count + 1
+                        );
+                    }
+                    Err(e) => {
+                        println!(
+                            "[Coord. {}] ✗ Estación {} falló nuevamente: {}",
+                            coord_id, retry_info.station_id, e
+                        );
+                        // Actualizar contador y tiempo para próximo intento
+                        retry_info.retry_count += 1;
+                        retry_info.last_attempt = Instant::now();
+                        updated_retries.push(retry_info);
+                    }
+                }
+            }
+
+            // Enviar los reintentos actualizados de vuelta
+            if !updated_retries.is_empty() {
+                self_addr.do_send(ActMsgAddRetries {
+                    retries: updated_retries,
+                });
+            }
+        });
+
+        // Programar próximo chequeo
+        let next_check_delay = Duration::from_secs(1);
+        ctx.run_later(next_check_delay, |_, ctx| {
+            ctx.address().do_send(ActMsgRetryNotifyStations);
+        });
+    }
+}
+
+impl Handler<ActMsgAddRetries> for RegionalCoordinator {
+    type Result = ();
+
+    fn handle(&mut self, msg: ActMsgAddRetries, _ctx: &mut Context<Self>) -> Self::Result {
+        // Agregamos los reintentos actualizados preservando los contadores
+        self.pending_station_notifications.extend(msg.retries);
     }
 }
 

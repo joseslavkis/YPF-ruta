@@ -1,7 +1,4 @@
 use crate::central_server::admin_connection::AdminConnection;
-use crate::central_server::subserver_connection::SubserverConnection;
-use crate::regional_coord::peer_connection::PeerConnection;
-use crate::regional_coord::station_connection::StationConnection;
 use crate::station::pump::Pump;
 pub(crate) use crate::utils::types::{
     CentralCardData, CentralCompanyData, Fuel, FullCardData, LockedResource, OfflineSale,
@@ -11,6 +8,8 @@ use crate::utils::types::{CentralServerClientType, SubserverClientType};
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::SocketAddr;
+use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 
 #[derive(Message, Serialize, Deserialize)]
@@ -39,6 +38,13 @@ pub struct MsgAdminCreateResponse {
     pub message: String,
 }
 
+// Enviado por el Coordinador Regional a la Estación cuando cambia el líder
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MsgNewLeader {
+    pub new_leader_id: u32,
+    pub new_leader_addr: String,
+}
+
 //Enviado por el Vehículo (TCP) a la Estación (Listener)
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Vehículo -> Estación (TCP): Solicitud de carga de combustible.
@@ -46,6 +52,17 @@ pub struct VehicleChargeRequest {
     pub card_id: usize,
     pub liters: f64,
     pub fuel: Fuel,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum StationListenerClientType {
+    Vehicle,
+    Coordinator(u32),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MsgHandshakeStation {
+    pub client_type: StationListenerClientType,
 }
 
 //Enviado por Estación al Vehículo (TCP)
@@ -118,9 +135,8 @@ pub struct ActMsgToAdminDisconnected;
 /// SubserverConnection -> CentralServer: Registro de subservidor (handshake interno Actix).
 pub struct ActMsgRegisterSubserver {
     pub subserver_id: u32,
-    pub addr: Addr<SubserverConnection>,
+    pub tx: Sender<CentralToSubserverMsg>,
 }
-
 // Oreja (SubserverConnection) --> Cerebro (CentralServer)
 #[derive(Message)]
 #[rtype(result = "()")]
@@ -141,7 +157,7 @@ pub struct ActMsgSendToSubserver(pub CentralToSubserverMsg);
 /// AdminConnection -> CentralServer: Registro de administrador conectado.
 pub struct ActMsgRegisterAdmin {
     pub admin_id: u32,
-    pub addr: Addr<AdminConnection>,
+    pub tx: Sender<CentralToAdminMsg>,
 }
 
 // Oreja (AdminConnection) --> Cerebro (CentralServer)
@@ -211,6 +227,7 @@ pub enum StationToSubserverMsg {
 pub enum SubserverToStationMsg {
     PaymentResponse(MsgPaymentResponse),
     SyncAck(MsgSyncAck),
+    NewLeader(MsgNewLeader),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -364,25 +381,20 @@ pub struct MsgConnectionLost;
 /// StationConnection -> Station: Señal de reconexión TCP con subservidor.
 pub struct MsgConnectionRestored;
 
+//Oreja (Estación) -> Cerebro (Estación)
+//Cambia la dirección del subservidor líder (reconexión por cambio de líder)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgUpdateSubserverAddr {
+    pub new_addr: SocketAddr,
+}
+
 //Oreja (Subservidor) -> Cerebro (Subservidor)
 //Envuelve el reporte TCP de ventas offline de una Estación.
 #[derive(Message, Debug)]
 #[rtype(result = "MsgSyncAck")] // Devuelve el struct de red
 /// StationConnection -> RegionalCoordinator: Reporte offline que genera un ACK de retorno.
 pub struct ActMsgReportOfflineSale(pub MsgReportOfflineSale);
-
-/// Mensaje que se envía cuando falla el loop de lectura de un PeerConnection
-#[derive(Message)]
-#[rtype(result = "()")]
-/// PeerConnection -> RegionalCoordinator: Falla del loop de lectura de un peer.
-pub struct ActMsgReadLoopFailed;
-
-/// Mensaje que se envía cuando se recibe un Pong de un
-/// coordinador peer
-#[derive(Message)]
-#[rtype(result = "()")]
-/// PeerConnection -> RegionalCoordinator: Se recibió un Pong del coordinador líder.
-pub struct ActMsgPongReceived;
 
 //Estacion -> Subservidor (TCP)
 //Petición de validación para una venta online.
@@ -503,23 +515,39 @@ pub struct MsgReportBulk {
 /// StationConnection -> RegionalCoordinator: Registro de nueva estación conectada.
 pub struct ActMsgRegisterStation {
     pub station_id: u32,
-    pub addr: Addr<StationConnection>,
+    pub tx: Sender<SubserverToStationMsg>,
 }
-
-//oreja del subserver --> cerebro del subserver
-//un subservidor par se conecta
 #[derive(Message)]
 #[rtype(result = "()")]
 /// PeerConnection -> RegionalCoordinator: Registro de nuevo subservidor par conectado.
 pub struct ActMsgRegisterPeer {
     pub peer_id: u32,
-    pub addr: Addr<PeerConnection>,
+    pub tx: Sender<PeerToPeerMsg>,
 }
 
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Timer interno: se alcanzó el timeout de envío de bulk (dispara reporte).
 pub struct ActMsgBulkTimeout;
+
+/// Mensaje periódico para reintentar notificar a estaciones que no pudieron ser contactadas
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgRetryNotifyStations;
+
+/// Registra estaciones que fallaron al ser notificadas sobre cambio de líder
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgRegisterFailedNotifications {
+    pub failed_stations: Vec<(usize, std::net::SocketAddr)>,
+}
+
+/// Agrega reintentos actualizados a la lista
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgAddRetries {
+    pub retries: Vec<crate::regional_coord::coordinator::StationNotificationRetry>,
+}
 
 //Consulta síncrona para una venta en "Zona de Riesgo".
 #[derive(Message)]

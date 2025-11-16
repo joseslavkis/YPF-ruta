@@ -3,7 +3,9 @@ use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tp_grupal_arustrados::config::{self, ProcesoInfo};
-use tp_grupal_arustrados::utils::messages::{VehicleChargeRequest, VehicleChargeResponse};
+use tp_grupal_arustrados::utils::messages::{
+    MsgHandshakeStation, StationListenerClientType, VehicleChargeRequest, VehicleChargeResponse,
+};
 use tp_grupal_arustrados::utils::types::Fuel;
 
 fn find_station_addr(map: &HashMap<usize, ProcesoInfo>, station_id: usize) -> Option<SocketAddr> {
@@ -61,6 +63,24 @@ async fn run_vehicle_simulation(
 
     match TcpStream::connect(station_addr).await {
         Ok(mut stream) => {
+            let handshake_msg = MsgHandshakeStation {
+                client_type: StationListenerClientType::Vehicle,
+            };
+            if let Ok(payload) = bincode::serialize(&handshake_msg) {
+                let len = payload.len() as u32;
+                if stream.write_u32(len).await.is_err() || stream.write_all(&payload).await.is_err()
+                {
+                    eprintln!("[Vehículo Tarj. {}] Error al enviar handshake.", card_id);
+                    return;
+                }
+            } else {
+                eprintln!(
+                    "[Vehículo Tarj. {}] Error al serializar handshake.",
+                    card_id
+                );
+                return;
+            }
+
             println!("[Vehículo Tarj. {}] Conectado.", card_id);
             let fuels = [("Regular", 900.0), ("Premium", 1050.0), ("Diesel", 1100.0)];
             let fuel = Fuel {
