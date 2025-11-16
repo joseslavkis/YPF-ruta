@@ -1,4 +1,3 @@
-use crate::central_server::admin_connection::AdminConnection;
 use crate::station::pump::Pump;
 pub(crate) use crate::utils::types::{
     CentralCardData, CentralCompanyData, Fuel, FullCardData, LockedResource, OfflineSale,

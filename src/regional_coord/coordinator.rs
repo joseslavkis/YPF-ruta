@@ -24,7 +24,7 @@ use tokio::time::{interval, Instant};
 const BULK_TIMEOUT_SECS: u64 = 10;
 const BULK_MIN_AMOUNT: u64 = 2000;
 
-/// Información de reintentos para notificar a una estación sobre cambio de líder
+/// Información de reintentos para notificar a una estación sobre cambio de líder.
 #[derive(Debug, Clone)]
 pub struct StationNotificationRetry {
     pub station_id: usize,
@@ -34,6 +34,7 @@ pub struct StationNotificationRetry {
 }
 
 impl StationNotificationRetry {
+    /// Crea una nueva estructura de reintentos para una estación dada.
     fn new(station_id: usize, station_addr: SocketAddr) -> Self {
         Self {
             station_id,
@@ -43,6 +44,7 @@ impl StationNotificationRetry {
         }
     }
 
+    /// Devuelve el próximo delay de reintento según la cantidad de intentos previos.
     fn next_delay(&self) -> Duration {
         match self.retry_count {
             0 => Duration::from_secs(5),
@@ -75,6 +77,7 @@ pub struct RegionalCoordinator {
 }
 
 impl RegionalCoordinator {
+    /// Crea un nuevo coordinador regional validando que exista una entrada 'central_server' en el mapa.
     pub fn new(
         id: usize,
         map: HashMap<usize, ProcesoInfo>,
@@ -109,6 +112,7 @@ impl RegionalCoordinator {
         })
     }
 
+    /// Obtiene la dirección de escucha (IP:puerto) propia desde el mapa de procesos.
     fn get_my_listen_addr(&self) -> Option<SocketAddr> {
         let id_usize = self.id;
         self.map.get(&id_usize).and_then(|info| {
@@ -118,6 +122,7 @@ impl RegionalCoordinator {
         })
     }
 
+    /// Obtiene la dirección del Servidor Central desde el mapa de procesos.
     fn get_central_server_addr(&self) -> Option<SocketAddr> {
         self.map
             .values()
@@ -129,6 +134,7 @@ impl RegionalCoordinator {
             })
     }
 
+    /// Programa verificaciones periódicas para el envío de reportes en lote (bulk).
     fn schedule_bulk_timeout_check(&self, ctx: &mut Context<Self>) {
         ctx.run_later(Duration::from_secs(BULK_TIMEOUT_SECS), |act, ctx| {
             ctx.address().do_send(ActMsgBulkTimeout);
@@ -136,6 +142,8 @@ impl RegionalCoordinator {
         });
     }
 
+    /// Envía un MsgReportBulk al Central si el acumulado supera el mínimo o si `force` es verdadero.
+    /// Limpia `unreported_spent` en caso de envío exitoso.
     fn send_bulk_if_needed(&mut self, force: bool) {
         println!(
             "[Coord. {}] (Cerebro): Mi unreported spent es: {:?}",
@@ -371,6 +379,7 @@ async fn notify_station_new_leader(
 impl Actor for RegionalCoordinator {
     type Context = Context<Self>;
 
+    /// Inicializa el servidor unificado, conectores P2P y al Servidor Central, y programa chequeos periódicos.
     fn started(&mut self, ctx: &mut Self::Context) {
         println!("[Coordinador Regional {}] (Cerebro): Iniciado.", self.id);
         let listen_addr = match self.get_my_listen_addr() {
@@ -513,6 +522,7 @@ async fn launch_peer_connector(
     }
 }
 
+/// Bucle de conexión P2P: envía/recibe mensajes, maneja Ping/Pong y reenvía mensajes al actor.
 async fn run_peer_connection_loop(
     my_id: u32,
     peer_id: u32,
@@ -597,6 +607,7 @@ async fn run_peer_connection_loop(
     println!("[PeerLoop {} -> {}] Detenido.", my_id, peer_id);
 }
 
+/// Conector al Servidor Central: envía handshake, reenvía mensajes y procesa respuestas.
 async fn launch_central_connector(
     coord_id: usize,
     cerebro_addr: Addr<RegionalCoordinator>,
@@ -677,6 +688,7 @@ async fn launch_central_connector(
     }
 }
 
+/// Servidor unificado: acepta conexiones de estaciones y pares, delegando su manejo.
 async fn launch_unified_server(
     coord_id: usize,
     coordinator_addr: Addr<RegionalCoordinator>,
@@ -719,6 +731,7 @@ async fn launch_unified_server(
         }
     }
 }
+
 /// func que maneja una conexión entrante, leyendo el handshake y despachando al handler adecuado
 async fn handle_incoming_connection(
     coord_id: usize,
@@ -795,7 +808,8 @@ async fn handle_incoming_connection(
         }
     }
 }
-/// func que maneja el loop de conexión con una estación
+
+/// Bucle de conexión con estación: reenvía mensajes hacia/desde el socket.
 async fn run_station_connection_loop(
     station_id: u32,
     coordinator_addr: Addr<RegionalCoordinator>,
@@ -854,6 +868,7 @@ async fn run_station_connection_loop(
     println!("[StationLoop {}] Detenido.", station_id);
 }
 
+/// Serializa y envía un mensaje hacia el Servidor Central por el socket.
 async fn handle_outgoing(
     coord_id: usize,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
@@ -888,6 +903,7 @@ async fn handle_outgoing(
     true
 }
 
+/// Lee y deserializa un mensaje del Servidor Central, reencaminándolo al actor.
 async fn handle_incoming(
     coord_id: usize,
     reader: &mut tokio::net::tcp::OwnedReadHalf,
@@ -932,6 +948,7 @@ async fn handle_incoming(
 
 impl Handler<ActMsgRegisterStation> for RegionalCoordinator {
     type Result = ();
+    /// Registra el canal de una estación para futuras comunicaciones.
     fn handle(&mut self, msg: ActMsgRegisterStation, _ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] (Cerebro): Estación registrada con ID {}",
@@ -943,6 +960,7 @@ impl Handler<ActMsgRegisterStation> for RegionalCoordinator {
 
 impl Handler<ActMsgRegisterPeer> for RegionalCoordinator {
     type Result = ();
+    /// Registra un par subservidor y, si es el primero, dispara una elección para determinar liderazgo.
     fn handle(&mut self, msg: ActMsgRegisterPeer, ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] (Cerebro): Par subservidor registrado con ID {}",
@@ -969,6 +987,7 @@ impl Handler<ActMsgRegisterPeer> for RegionalCoordinator {
 impl Handler<ActMsgStationDisconnected> for RegionalCoordinator {
     type Result = ();
 
+    /// Elimina la estación desconectada de la tabla de estaciones activas.
     fn handle(&mut self, msg: ActMsgStationDisconnected, _ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] (Cerebro): Estación desconectada con ID {}",
@@ -981,6 +1000,7 @@ impl Handler<ActMsgStationDisconnected> for RegionalCoordinator {
 impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
     type Result = ();
 
+    /// Gestiona la desconexión de un par subservidor y reinicia tareas de conexión si corresponde.
     fn handle(&mut self, msg: ActMsgPeerDisconnected, ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] (Cerebro): Par subservidor desconectado con ID {}",
@@ -1024,6 +1044,7 @@ impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
 impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
     type Result = ();
 
+    /// Maneja mensajes P2P (Elección, OK, Coordinator) y actualiza estado de liderazgo.
     fn handle(&mut self, msg: ActMsgPeerMessage, ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] Mensaje de peer {}: {:?}",
@@ -1084,6 +1105,7 @@ impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
 impl Handler<ActMsgElectionTimeout> for RegionalCoordinator {
     type Result = ();
 
+    /// Gestiona el timeout de elección: se proclama líder si sigue esperando OKs.
     fn handle(&mut self, _msg: ActMsgElectionTimeout, ctx: &mut Context<Self>) {
         if self.waiting_for_ok {
             self.become_leader(ctx);
@@ -1095,7 +1117,7 @@ impl Handler<ActMsgElectionTimeout> for RegionalCoordinator {
 
 impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
     type Result = ();
-
+    /// Procesa una solicitud de pago: aprueba/rechaza localmente usando caché o reenvía al Central.
     fn handle(
         &mut self,
         msg: ActMsgStationPaymentRequest,
@@ -1198,6 +1220,7 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
 impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
     type Result = ();
 
+    /// Maneja mensajes provenientes del Central: actualizaciones de caché y respuestas de balance.
     fn handle(&mut self, msg: ActMsgCentralMessage, _ctx: &mut Context<Self>) {
         match msg.0 {
             CentralToSubserverMsg::BalanceCheckResponse(resp) => {
@@ -1245,6 +1268,7 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
 impl Handler<ActMsgStationOfflineSale> for RegionalCoordinator {
     type Result = ();
 
+    /// Procesa reportes de ventas offline (pendiente de implementación).
     fn handle(&mut self, _msg: ActMsgStationOfflineSale, _ctx: &mut Context<Self>) -> Self::Result {
         todo!()
     }
@@ -1253,6 +1277,7 @@ impl Handler<ActMsgStationOfflineSale> for RegionalCoordinator {
 impl Handler<ActMsgBulkTimeout> for RegionalCoordinator {
     type Result = ();
 
+    /// Fuerza el envío de reportes en lote ante un timeout del temporizador.
     fn handle(&mut self, _msg: ActMsgBulkTimeout, _ctx: &mut Context<Self>) -> Self::Result {
         println!(
             "[Coord. {}] (Cerebro): Verificando envío de bulks por timeout.",
@@ -1265,6 +1290,7 @@ impl Handler<ActMsgBulkTimeout> for RegionalCoordinator {
 impl Handler<ActMsgRegisterFailedNotifications> for RegionalCoordinator {
     type Result = ();
 
+    /// Registra estaciones que fallaron al ser notificadas para futuros reintentos.
     fn handle(
         &mut self,
         msg: ActMsgRegisterFailedNotifications,
@@ -1293,6 +1319,7 @@ impl Handler<ActMsgRegisterFailedNotifications> for RegionalCoordinator {
 impl Handler<ActMsgRetryNotifyStations> for RegionalCoordinator {
     type Result = ();
 
+    /// Reintenta notificar a estaciones sobre un nuevo líder siguiendo política de backoff.
     fn handle(&mut self, _msg: ActMsgRetryNotifyStations, ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_leader {
             // Si ya no somos líder, limpiar la lista
@@ -1421,6 +1448,7 @@ impl Handler<ActMsgRetryNotifyStations> for RegionalCoordinator {
 impl Handler<ActMsgAddRetries> for RegionalCoordinator {
     type Result = ();
 
+    /// Reincorpora a la lista de reintentos aquellos que continuarán reintentándose.
     fn handle(&mut self, msg: ActMsgAddRetries, _ctx: &mut Context<Self>) -> Self::Result {
         // Agregamos los reintentos actualizados preservando los contadores
         self.pending_station_notifications.extend(msg.retries);
@@ -1430,6 +1458,7 @@ impl Handler<ActMsgAddRetries> for RegionalCoordinator {
 impl Handler<ActMsgSendToCentral> for RegionalCoordinator {
     type Result = ();
 
+    /// Envía un mensaje hacia el Servidor Central mediante el canal dedicado si está disponible.
     fn handle(&mut self, msg: ActMsgSendToCentral, _ctx: &mut Context<Self>) {
         if let Some(tx) = &self.central_conn_tx {
             if tx.try_send(msg.0).is_err() {
@@ -1450,6 +1479,7 @@ impl Handler<ActMsgSendToCentral> for RegionalCoordinator {
 impl Handler<ActMsgCentralConnected> for RegionalCoordinator {
     type Result = ();
 
+    /// Notifica conexión establecida con el Servidor Central.
     fn handle(&mut self, _msg: ActMsgCentralConnected, _ctx: &mut Context<Self>) -> Self::Result {
         println!(
             "[Coord. {}] (Cerebro): Conectado al Servidor Central.",
@@ -1461,8 +1491,137 @@ impl Handler<ActMsgCentralConnected> for RegionalCoordinator {
 impl Handler<ActMsgCentralDisconnected> for RegionalCoordinator {
     type Result = ();
 
+    /// Notifica desconexión del Servidor Central y limpia el canal de salida.
     fn handle(&mut self, _msg: ActMsgCentralDisconnected, _ctx: &mut Context<Self>) {
         println!("[Coord. {}] (Cerebro): Desconectado del Servidor Central. Tarea de reconexión está activa.", self.id);
         self.central_conn_tx = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::messages::{SubserverToCentralMsg, SubserverToStationMsg};
+    use std::net::Ipv4Addr;
+    use tokio::sync::mpsc;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[derive(Message)]
+    #[rtype(result = "CoordSnapshot")]
+    struct GetCoordSnapshot;
+
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    struct CoordSnapshot {
+        is_leader: bool,
+        leader_id: Option<usize>,
+        waiting_for_ok: bool,
+        stations: usize,
+        peers: usize,
+        unreported_total: u64,
+        pending_risk: usize,
+        pending_notifs: usize,
+    }
+
+    impl Handler<GetCoordSnapshot> for RegionalCoordinator {
+        type Result = MessageResult<GetCoordSnapshot>;
+        fn handle(&mut self, _msg: GetCoordSnapshot, _ctx: &mut Context<Self>) -> Self::Result {
+            let total: u64 = self.unreported_spent.values().copied().sum();
+            MessageResult(CoordSnapshot {
+                is_leader: self.is_leader,
+                leader_id: self.leader_id,
+                waiting_for_ok: self.waiting_for_ok,
+                stations: self.active_stations.len(),
+                peers: self.active_peers.len(),
+                unreported_total: total,
+                pending_risk: self.pending_risk_checks.len(),
+                pending_notifs: self.pending_station_notifications.len(),
+            })
+        }
+    }
+
+    #[derive(Message)]
+    #[rtype(result = "()")] 
+    struct ExecSendBulk { force: bool }
+
+    impl Handler<ExecSendBulk> for RegionalCoordinator {
+        type Result = ();
+        fn handle(&mut self, msg: ExecSendBulk, _ctx: &mut Context<Self>) -> Self::Result {
+            self.send_bulk_if_needed(msg.force);
+        }
+    }
+
+    #[derive(Message)]
+    #[rtype(result = "()")]
+    struct SetCentralTx(pub mpsc::Sender<SubserverToCentralMsg>);
+
+    impl Handler<SetCentralTx> for RegionalCoordinator {
+        type Result = ();
+        fn handle(&mut self, msg: SetCentralTx, _ctx: &mut Context<Self>) -> Self::Result {
+            self.central_conn_tx = Some(msg.0);
+        }
+    }
+
+    #[derive(Message)]
+    #[rtype(result = "()")]
+    struct AddUnreported { card_id: usize, amount: u64 }
+
+    impl Handler<AddUnreported> for RegionalCoordinator {
+        type Result = ();
+        fn handle(&mut self, msg: AddUnreported, _ctx: &mut Context<Self>) -> Self::Result {
+            *self.unreported_spent.entry(msg.card_id).or_default() += msg.amount;
+        }
+    }
+
+    fn make_map_with_central_and_self(self_id: usize) -> HashMap<usize, ProcesoInfo> {
+        let mut map = HashMap::new();
+        map.insert(self_id, ProcesoInfo { id: self_id, role: "subservidor".into(), ip: Ipv4Addr::LOCALHOST, port: 0 });
+        map.insert(9999, ProcesoInfo { id: 9999, role: "central_server".into(), ip: Ipv4Addr::LOCALHOST, port: 0 });
+        map
+    }
+
+    #[actix_rt::test]
+    async fn new_requires_central_in_map() {
+        let mut map = HashMap::new();
+        map.insert(1, ProcesoInfo { id: 1, role: "subservidor".into(), ip: Ipv4Addr::LOCALHOST, port: 0 });
+        let rc = RegionalCoordinator::new(1, map);
+        assert!(rc.is_err());
+    }
+
+    #[actix_rt::test]
+    async fn send_bulk_if_needed_forced_sends_and_clears() {
+        let rc = RegionalCoordinator::new(1, make_map_with_central_and_self(1)).unwrap().start();
+        let (tx, mut rx) = mpsc::channel::<SubserverToCentralMsg>(10);
+        rc.do_send(SetCentralTx(tx));
+        rc.do_send(AddUnreported { card_id: 7, amount: 150 });
+        rc.send(ExecSendBulk { force: true }).await.unwrap();
+        let sent = rx.recv().await.expect("bulk message");
+        match sent {
+            SubserverToCentralMsg::ReportBulk(b) => {
+                assert_eq!(b.bulks.get(&7), Some(&150));
+            }
+            other => panic!("unexpected message: {:?}", other),
+        }
+        let snap = rc.send(GetCoordSnapshot).await.unwrap();
+        assert_eq!(snap.unreported_total, 0);
+    }
+
+    #[actix_rt::test]
+    async fn register_station_adds_active_station() {
+        let rc = RegionalCoordinator::new(2, make_map_with_central_and_self(2)).unwrap().start();
+        let (tx, _rx) = mpsc::channel::<SubserverToStationMsg>(10);
+        rc.do_send(ActMsgRegisterStation { station_id: 42, tx });
+        let snap = rc.send(GetCoordSnapshot).await.unwrap();
+        assert_eq!(snap.stations, 1);
+    }
+
+    #[test]
+    fn retry_policy_next_delay_and_should_retry() {
+        let mut r = StationNotificationRetry { station_id: 1, station_addr: "127.0.0.1:0".parse().unwrap(), retry_count: 0, last_attempt: Instant::now() - Duration::from_secs(6) };
+        assert_eq!(r.next_delay(), Duration::from_secs(5));
+        assert!(r.should_retry());
+        r.retry_count = 2;
+        assert_eq!(r.next_delay(), Duration::from_secs(20));
     }
 }
