@@ -6,7 +6,10 @@ use actix::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf}};
+use tokio::net::{
+    tcp::{OwnedReadHalf, OwnedWriteHalf},
+    TcpListener, TcpStream,
+};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 pub struct CentralServer {
     id: usize,
@@ -439,7 +442,10 @@ impl CentralServer {
         });
         for (id, sub_tx) in self.active_subservers.iter() {
             if sub_tx.try_send(update_msg.clone()).is_err() {
-                println!("[Central {}] Error enviando GlobalCacheUpdate a Subservidor {} (canal lleno)", self.id, id);
+                println!(
+                    "[Central {}] Error enviando GlobalCacheUpdate a Subservidor {} (canal lleno)",
+                    self.id, id
+                );
             }
         }
 
@@ -697,7 +703,10 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
         };
 
         if let Some(sub_tx) = self.active_subservers.get(&msg.subserver_id) {
-            if sub_tx.try_send(CentralToSubserverMsg::BalanceCheckResponse(response)).is_err() {
+            if sub_tx
+                .try_send(CentralToSubserverMsg::BalanceCheckResponse(response))
+                .is_err()
+            {
                 println!("[Central {}] Error enviando BalanceCheckResponse a Subservidor {} (canal lleno)", self.id, msg.subserver_id);
             }
         } else {
@@ -771,10 +780,7 @@ async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut strea
                     let subserver_id = handshake.id;
                     let (tx, rx) = mpsc::channel(100);
 
-                    central_addr.do_send(ActMsgRegisterSubserver {
-                        subserver_id,
-                        tx,
-                    });
+                    central_addr.do_send(ActMsgRegisterSubserver { subserver_id, tx });
 
                     let (reader, writer) = stream.into_split(); // <-- Dividir stream
 
@@ -784,7 +790,8 @@ async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut strea
                         rx,
                         reader,
                         writer,
-                    ).await;
+                    )
+                    .await;
 
                     central_addr.do_send(ActMsgSubserverDisconnected { subserver_id });
                 }

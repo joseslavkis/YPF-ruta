@@ -349,7 +349,6 @@ pub struct MsgUpdateSubserverAddr {
 #[rtype(result = "MsgSyncAck")] // Devuelve el struct de red
 pub struct ActMsgReportOfflineSale(pub MsgReportOfflineSale);
 
-
 //Estacion -> Subservidor (TCP)
 //Petición de validación para una venta online.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -466,6 +465,25 @@ pub struct ActMsgRegisterPeer {
 #[derive(Message)]
 #[rtype(result = "()")]
 pub struct ActMsgBulkTimeout;
+
+/// Mensaje periódico para reintentar notificar a estaciones que no pudieron ser contactadas
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgRetryNotifyStations;
+
+/// Registra estaciones que fallaron al ser notificadas sobre cambio de líder
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgRegisterFailedNotifications {
+    pub failed_stations: Vec<(usize, std::net::SocketAddr)>,
+}
+
+/// Agrega reintentos actualizados a la lista
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgAddRetries {
+    pub retries: Vec<crate::regional_coord::coordinator::StationNotificationRetry>,
+}
 
 //Consulta síncrona para una venta en "Zona de Riesgo".
 #[derive(Message)]

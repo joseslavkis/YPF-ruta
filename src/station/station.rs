@@ -1,6 +1,11 @@
 use crate::config::ProcesoInfo;
 use crate::station::pump::Pump;
-use crate::utils::messages::{ActMsgPaymentResponse, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgPaymentRequest, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse};
+use crate::utils::messages::{
+    ActMsgPaymentResponse, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost,
+    MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver,
+    MsgPaymentRequest, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg,
+    SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse,
+};
 use crate::utils::types::{OfflineSale, StationCardCache, SubserverClientType};
 use actix::prelude::*;
 use bincode;
@@ -94,7 +99,7 @@ impl Actor for Station {
                 self_addr_clone,
                 subserver_addr_shared_clone,
             )
-                .await;
+            .await;
         });
     }
 }
@@ -215,7 +220,10 @@ async fn handle_coordinator_notification(
     let len = match stream.read_u32().await {
         Ok(l) if l > 0 => l,
         _ => {
-            eprintln!("[Estación {} Listener]: Coordinador cerró conexión antes de enviar MsgNewLeader", station_id);
+            eprintln!(
+                "[Estación {} Listener]: Coordinador cerró conexión antes de enviar MsgNewLeader",
+                station_id
+            );
             return;
         }
     };
@@ -238,9 +246,10 @@ async fn handle_coordinator_notification(
 
             match new_leader.new_leader_addr.parse::<SocketAddr>() {
                 Ok(new_addr) => {
+                    let old_addr = *subserver_addr.read().await;
                     println!(
-                        "[Estación {} Listener]: Actualizando líder a {}",
-                        station_id, new_addr
+                        "[Estación {} Listener]: Actualizando líder de {} a {}",
+                        station_id, old_addr, new_addr
                     );
 
                     *subserver_addr.write().await = new_addr;
@@ -574,17 +583,8 @@ impl Handler<MsgConnectionRestored> for Station {
 impl Handler<MsgUpdateSubserverAddr> for Station {
     type Result = ();
 
-    fn handle(&mut self, msg: MsgUpdateSubserverAddr, _ctx: &mut Context<Self>) -> Self::Result {
-        let subserver_addr = self.subserver_addr.clone();
-        let new_addr = msg.new_addr;
-
-        actix::spawn(async move {
-            let old = *subserver_addr.read().await;
-            *subserver_addr.write().await = new_addr;
-            println!(
-                "[Estación] (Cerebro): Dirección de Subservidor actualizada: {} -> {}",
-                old, new_addr
-            );
-        });
+    fn handle(&mut self, _msg: MsgUpdateSubserverAddr, _ctx: &mut Context<Self>) -> Self::Result {
+        // La actualización ya se hizo en el listener antes de enviar este mensaje
+        // Este handler existe solo para mantener la compatibilidad
     }
 }
