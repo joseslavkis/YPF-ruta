@@ -141,7 +141,7 @@ pub struct ActMsgSendToSubserver(pub CentralToSubserverMsg);
 #[rtype(result = "()")]
 pub struct ActMsgRegisterAdmin {
     pub admin_id: u32,
-    pub addr: Addr<AdminConnection>,
+    pub tx: Sender<CentralToAdminMsg>,
 }
 
 // Oreja (AdminConnection) --> Cerebro (CentralServer)
