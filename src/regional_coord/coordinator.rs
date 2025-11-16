@@ -1,6 +1,5 @@
 use crate::config::ProcesoInfo;
-use crate::regional_coord::station_connection::StationConnection;
-use crate::utils::messages::{ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage, ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer, ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation, ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest, CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeStation, MsgHandshakeSubserver, MsgNewLeader, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, StationListenerClientType, SubserverToCentralMsg, SubserverToStationMsg};
+use crate::utils::messages::{ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralMessage, ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterPeer, ActMsgRegisterStation, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation, ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest, CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeStation, MsgHandshakeSubserver, MsgNewLeader, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, StationListenerClientType, StationToSubserverMsg, SubserverToCentralMsg, SubserverToStationMsg};
 use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType};
 use actix::prelude::*;
 use std::collections::HashMap;
@@ -23,7 +22,7 @@ pub struct RegionalCoordinator {
     is_leader: bool,
     pending_risk_checks: HashMap<(u32, u64), MsgPaymentRequest>,
     leader_id: Option<usize>,
-    active_stations: HashMap<u32, Addr<StationConnection>>,
+    active_stations: HashMap<u32, Sender<SubserverToStationMsg>>,
     active_peers: HashMap<u32, Sender<PeerToPeerMsg>>,
     central_conn_tx: Option<Sender<SubserverToCentralMsg>>,
     waiting_for_ok: bool,
@@ -656,7 +655,7 @@ async fn launch_unified_server(
         }
     }
 }
-
+/// func que maneja una conexión entrante, leyendo el handshake y despachando al handler adecuado
 async fn handle_incoming_connection(
     coord_id: usize,
     coordinator_addr: Addr<RegionalCoordinator>,
@@ -699,12 +698,25 @@ async fn handle_incoming_connection(
 
     match handshake.client_type {
         SubserverClientType::Station => {
-            let station_conn =
-                StationConnection::new(handshake.id, stream, coordinator_addr.clone()).start();
+            let station_id = handshake.id;
+            let (tx, rx) = mpsc::channel(100);
+
             coordinator_addr.do_send(ActMsgRegisterStation {
-                station_id: handshake.id,
-                addr: station_conn,
+                station_id,
+                tx,
             });
+
+            let (reader, writer) = stream.into_split();
+
+            run_station_connection_loop(
+                station_id,
+                coordinator_addr.clone(),
+                rx,
+                reader,
+                writer,
+            ).await;
+
+            coordinator_addr.do_send(ActMsgStationDisconnected { station_id });
         }
         SubserverClientType::PeerSubserver => {
             let peer_id = handshake.id;
@@ -726,6 +738,64 @@ async fn handle_incoming_connection(
             coordinator_addr.do_send(ActMsgPeerDisconnected { peer_id });
         }
     }
+}
+/// func que maneja el loop de conexión con una estación
+async fn run_station_connection_loop(
+    station_id: u32,
+    coordinator_addr: Addr<RegionalCoordinator>,
+    mut mpsc_rx: Receiver<SubserverToStationMsg>,
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+) {
+    println!("[StationLoop {}] Iniciado.", station_id);
+    loop {
+        tokio::select! {
+            //mensajes del Cerebro (Coord) -> Socket de estación
+            Some(msg_to_send) = mpsc_rx.recv() => {
+                if let Ok(payload) = bincode::serialize(&msg_to_send) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        println!("[StationLoop {}] Error escribiendo en socket. Desconectando.", station_id);
+                        break;
+                    }
+                }
+            }
+
+            //Mensajes del Socket --> Cerebro (Coord)
+            read_result = reader.read_u32() => {
+                 match read_result {
+                    Ok(len) if len > 0 => {
+                        let mut buf = vec![0u8; len as usize];
+                        if reader.read_exact(&mut buf).await.is_err() {
+                            println!("[StationLoop {}] Error leyendo payload. Desconectando.", station_id);
+                            break;
+                        }
+
+                        match bincode::deserialize::<StationToSubserverMsg>(&buf) {
+                            Ok(StationToSubserverMsg::PaymentRequest(req)) => {
+                                coordinator_addr.do_send(ActMsgStationPaymentRequest {
+                                    station_id,
+                                    request: req,
+                                });
+                            }
+                            Ok(StationToSubserverMsg::ReportOfflineSale(report)) => {
+                                coordinator_addr.do_send(ActMsgStationOfflineSale {
+                                    station_id,
+                                    sale: report.sale,
+                                });
+                            }
+                            Err(e) => println!("[StationLoop {}] Error deserializando: {}", station_id, e),
+                        }
+                    }
+                    _ => {
+                        println!("[StationLoop {}] Conexión cerrada por estación.", station_id);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    println!("[StationLoop {}] Detenido.", station_id);
 }
 
 async fn handle_outgoing(
@@ -806,13 +876,12 @@ async fn handle_incoming(
 
 impl Handler<ActMsgRegisterStation> for RegionalCoordinator {
     type Result = ();
-
     fn handle(&mut self, msg: ActMsgRegisterStation, _ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] (Cerebro): Estación registrada con ID {}",
             self.id, msg.station_id
         );
-        self.active_stations.insert(msg.station_id, msg.addr);
+        self.active_stations.insert(msg.station_id, msg.tx);
     }
 }
 
@@ -979,7 +1048,7 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
 
         if let Some(card_cache) = self.card_cache.get_mut(&req.card_id) {
             let estimated_spent = card_cache.last_known_global_spent + req.amount_price;
-
+            println!("GASTO ESTIMADO: {}", estimated_spent);
             if estimated_spent < card_cache.soft_limit_price {
                 println!(
                     "[Coord. {}] (Cerebro): Aprobado localmente (Zona Segura).",
@@ -1002,12 +1071,32 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
                 };
 
                 if let Some(station_conn) = self.active_stations.get(&msg.station_id) {
-                    station_conn.do_send(ActMsgSendToStation(
-                        SubserverToStationMsg::PaymentResponse(response),
-                    ));
+                    if station_conn.try_send(SubserverToStationMsg::PaymentResponse(response)).is_err() {
+                        println!("[Coord. {}] Error enviando PaymentResponse a Estación {} (canal lleno)", self.id, msg.station_id);
+                    }
                 }
 
                 self.send_bulk_if_needed(false);
+                return;
+            } else if estimated_spent > card_cache.hard_limit_price {
+                println!(
+                    "[Coord. {}] (Cerebro): Rechazado localmente (Hard Limit Excedido).",
+                    self.id
+                );
+
+                let response = MsgPaymentResponse {
+                    transaction_id: req.transaction_id,
+                    card_id: req.card_id,
+                    approved: false,
+                    reason: Some(format!("Hard Limit Excedido ({} > {})", estimated_spent, card_cache.hard_limit_price)),
+                    cache_data: None,
+                };
+
+                if let Some(station_conn) = self.active_stations.get(&msg.station_id) {
+                    if station_conn.try_send(SubserverToStationMsg::PaymentResponse(response)).is_err() {
+                        println!("[Coord. {}] Error enviando PaymentResponse (Rechazo) a Estación {} (canal lleno)", self.id, msg.station_id);
+                    }
+                }
                 return;
             }
         }
@@ -1051,7 +1140,7 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                     self.card_cache.insert(resp.card_id, cache_data.clone());
                 }
 
-                if let Some(station_conn) = self.active_stations.get(&resp.station_id) {
+                if let Some(station_tx) = self.active_stations.get(&resp.station_id) {
                     self.pending_risk_checks
                         .remove(&(resp.station_id, resp.transaction_id));
 
@@ -1063,9 +1152,9 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                         cache_data: resp.updated_cache_data.map(|fd| fd.into()),
                     };
 
-                    station_conn.do_send(ActMsgSendToStation(
-                        SubserverToStationMsg::PaymentResponse(station_response),
-                    ));
+                    if station_tx.try_send(SubserverToStationMsg::PaymentResponse(station_response)).is_err() {
+                        println!("[Coord. {}] Error enviando PaymentResponse a Estación {} (canal lleno)", self.id, resp.station_id);
+                    }
                 }
             }
 

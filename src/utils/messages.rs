@@ -1,5 +1,4 @@
 use crate::central_server::admin_connection::AdminConnection;
-use crate::regional_coord::station_connection::StationConnection;
 use crate::station::pump::Pump;
 pub(crate) use crate::utils::types::{
     CentralCardData, CentralCompanyData, Fuel, FullCardData, LockedResource, OfflineSale,
@@ -455,9 +454,8 @@ pub struct MsgReportBulk {
 #[rtype(result = "()")]
 pub struct ActMsgRegisterStation {
     pub station_id: u32,
-    pub addr: Addr<StationConnection>,
+    pub tx: Sender<SubserverToStationMsg>,
 }
-
 #[derive(Message)]
 #[rtype(result = "()")]
 pub struct ActMsgRegisterPeer {
