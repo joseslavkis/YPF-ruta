@@ -216,8 +216,16 @@ impl Administrator {
         }
         if let Some(msg) = msg_to_send {
             if conn_tx.try_send(msg.clone()).is_ok() {
-                self.pending_command = Some(msg);
-                false
+                self.pending_command = Some(msg.clone());
+                match msg {
+                    AdminToCentralMsg::ReleaseLock(_) => {
+                        println!("[Admin {}] (Cerebro): Enviando ReleaseLock...", self.id);
+                        true
+                    }
+                    _ => {
+                        false
+                    }
+                }
             } else {
                 println!("\n[Admin {}] Error: Canal de conexión lleno.", self.id);
                 true

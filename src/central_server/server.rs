@@ -1031,8 +1031,6 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
 impl Handler<MsgCoordinator> for CentralServer {
     type Result = ();
 
-    /// Maneja la notificación de un nuevo líder de región.
-    /// Le envía el "cache warming" (snapshot completo) de todas las tarjetas.
     fn handle(&mut self, msg: MsgCoordinator, _ctx: &mut Context<Self>) -> Self::Result {
         let leader_id = msg.leader_id;
         println!(
@@ -1040,7 +1038,6 @@ impl Handler<MsgCoordinator> for CentralServer {
             self.id, leader_id
         );
 
-        // Buscar el canal de comunicación de este líder
         let Some(leader_tx) = self.active_subservers.get(&leader_id) else {
             println!(
                 "[Central {}] Advertencia: Nuevo líder {} notificó, pero no se encontró en 'active_subservers'.",
@@ -1049,7 +1046,6 @@ impl Handler<MsgCoordinator> for CentralServer {
             return;
         };
 
-        // --- Lógica de "Cache Warming" (movida aquí) ---
         println!(
             "[Central {}] Enviando snapshot de caché de {} tarjetas al nuevo LÍDER {}...",
             self.id,
