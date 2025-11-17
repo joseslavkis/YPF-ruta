@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 #[derive(Message, Serialize, Deserialize)]
 #[rtype(result = "()")]
 /// Admin -> Central (TCP envuelto): Solicitud para crear una nueva compañía con límite global inicial.
+#[derive(Clone)]
 pub struct MsgAdminCreateCompany {
     pub admin_id: u32,
     pub company_id: usize,
@@ -23,11 +24,22 @@ pub struct MsgAdminCreateCompany {
 #[derive(Message, Serialize, Deserialize)]
 #[rtype(result = "()")]
 /// Admin -> Central (TCP envuelto): Solicitud para crear una nueva tarjeta dentro de una compañía.
+#[derive(Clone)]
 pub struct MsgAdminCreateCard {
     pub admin_id: u32,
     pub card_id: usize,
     pub company_id: usize,
     pub individual_limit: u64,
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Mensaje interno: forzar reconexión del coordinador al nuevo líder central.
+pub struct ActMsgCentralForceReconnect(pub SocketAddr);
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct MsgGlobalCacheBulkUpdate {
+    pub all_cards: HashMap<usize, FullCardData>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -81,7 +93,7 @@ pub struct ActMsgProcessVehicleRequest {
     pub sender: oneshot::Sender<VehicleChargeResponse>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 /// Admin -> Central (TCP agrupado): Variantes de requests administrativos.
 pub enum AdminToCentralMsg {
     RequestData(MsgAdminRequestData),
@@ -91,6 +103,11 @@ pub enum AdminToCentralMsg {
     CreateCompany(MsgAdminCreateCompany),
     CreateCard(MsgAdminCreateCard),
 }
+
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Mensaje interno: forzar reconexión a nueva dirección de líder.
+pub struct ActMsgAdminForceReconnect(pub SocketAddr);
 
 #[derive(Serialize, Deserialize)]
 /// Central -> Admin (TCP agrupado): Variantes de respuestas administrativas.
@@ -247,6 +264,7 @@ pub enum SubserverToCentralMsg {
 pub enum CentralToSubserverMsg {
     BalanceCheckResponse(MsgBalanceCheckResponse),
     GlobalCacheUpdate(MsgGlobalCacheUpdate),
+    GlobalCacheBulkUpdate(MsgGlobalCacheBulkUpdate),
     // Follower redirect: indica a qué líder reconectar
     NotLeader { leader_id: u32, leader_addr: String },
     // Broadcast de cambio de líder
@@ -649,6 +667,7 @@ pub struct MsgBalanceCheckResponse {
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 /// Admin -> Central (TCP): Solicitud de datos de su compañía.
+#[derive(Clone)]
 pub struct MsgAdminRequestData {
     pub admin_id: u32,
     pub company_id: usize,
@@ -677,6 +696,7 @@ pub struct MsgAdminDataResponse {
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 /// Admin -> Central (TCP): Solicitud de lock sobre recurso (tarjeta o compañía).
+#[derive(Clone)]
 pub struct MsgAdminRequestLock {
     pub admin_id: u32,
     pub resource: LockedResource,
@@ -702,6 +722,7 @@ pub struct MsgAdminLockDenied {
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
 /// Admin -> Central (TCP): Solicitud de actualización de límite en recurso bloqueado.
+#[derive(Clone)]
 pub struct MsgAdminUpdateLimit {
     pub admin_id: u32,
     pub resource: LockedResource,

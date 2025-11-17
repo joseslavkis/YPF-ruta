@@ -1031,8 +1031,52 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
 impl Handler<MsgCoordinator> for CentralServer {
     type Result = ();
 
-    fn handle(&mut self, _msg: MsgCoordinator, _ctx: &mut Context<Self>) -> Self::Result {
-        todo!()
+    /// Maneja la notificación de un nuevo líder de región.
+    /// Le envía el "cache warming" (snapshot completo) de todas las tarjetas.
+    fn handle(&mut self, msg: MsgCoordinator, _ctx: &mut Context<Self>) -> Self::Result {
+        let leader_id = msg.leader_id;
+        println!(
+            "[Central {}] Notificación recibida: Subservidor {} es el nuevo LÍDER.",
+            self.id, leader_id
+        );
+
+        // Buscar el canal de comunicación de este líder
+        let Some(leader_tx) = self.active_subservers.get(&leader_id) else {
+            println!(
+                "[Central {}] Advertencia: Nuevo líder {} notificó, pero no se encontró en 'active_subservers'.",
+                self.id, leader_id
+            );
+            return;
+        };
+
+        // --- Lógica de "Cache Warming" (movida aquí) ---
+        println!(
+            "[Central {}] Enviando snapshot de caché de {} tarjetas al nuevo LÍDER {}...",
+            self.id,
+            self.all_cards.len(),
+            leader_id
+        );
+
+        let mut all_cards_map: HashMap<usize, FullCardData> = HashMap::new();
+        for (card_id, card_data) in &self.all_cards {
+            all_cards_map.insert(*card_id, card_data.clone().into());
+        }
+
+        let bulk_msg = CentralToSubserverMsg::GlobalCacheBulkUpdate(MsgGlobalCacheBulkUpdate {
+            all_cards: all_cards_map,
+        });
+
+        if let Err(e) = leader_tx.try_send(bulk_msg) {
+            println!(
+                "[Central {}] Error enviando GlobalCacheBulkUpdate al LÍDER {}: {}",
+                self.id, leader_id, e
+            );
+        } else {
+            println!(
+                "[Central {}] Sincronización de caché inicial para LÍDER {} completada.",
+                self.id, leader_id
+            );
+        }
     }
 }
 

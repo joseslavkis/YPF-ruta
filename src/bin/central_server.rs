@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use actix::prelude::*;
 use tp_grupal_arustrados::central_server::server::CentralServer;
-use tp_grupal_arustrados::utils::utils::extract_config_map;
+use tp_grupal_arustrados::config;
+use tp_grupal_arustrados::config::ProcesoInfo;
 use tp_grupal_arustrados::utils::utils::extract_id;
 
 #[actix_rt::main]
@@ -9,7 +11,7 @@ async fn main() {
 
     println!("[Central {}]: Iniciando...", server_id);
 
-    let config_map = extract_config_map();
+    let config_map = extract_config_map("central_server_mapa.json".to_string());
 
     let server = match CentralServer::new(server_id as usize, config_map) {
         Ok(srv) => srv,
@@ -38,4 +40,15 @@ async fn main() {
     };
     println!("\n[Central {}]: Apagando...", server_id);
     System::current().stop();
+}
+
+pub fn extract_config_map(file_name: String) -> HashMap<usize, ProcesoInfo> {
+    let config_map = match config::load_config(&file_name) {
+        Ok(map) => map,
+        Err(e) => {
+            eprintln!("[Error]: No se pudo cargar mapa.json: {}", e);
+            std::process::exit(1);
+        }
+    };
+    config_map
 }

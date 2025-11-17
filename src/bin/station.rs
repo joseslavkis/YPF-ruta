@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use actix::prelude::*;
 use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -7,10 +8,10 @@ use tp_grupal_arustrados::station::station::Station;
 
 #[actix_rt::main]
 async fn main() {
-    let station_id = parse_station_id();
+    let (station_id, file_name) = extract_info();
     println!("[Estación {}]: Iniciando...", station_id);
 
-    let config_map = load_configuration(station_id);
+    let config_map = extract_config_map(file_name);
     let station_info = get_station_info(&config_map, station_id);
     let leader_info = find_leader(&config_map, station_id);
 
@@ -40,16 +41,6 @@ fn parse_station_id() -> u32 {
 
     args[1].parse().unwrap_or_else(|e| {
         eprintln!("Error al parsear station_id: {}", e);
-        std::process::exit(1);
-    })
-}
-
-fn load_configuration(station_id: u32) -> std::collections::HashMap<usize, ProcesoInfo> {
-    config::load_config("mapa.json").unwrap_or_else(|e| {
-        eprintln!(
-            "[Estación {}]: Error al cargar mapa.json: {}",
-            station_id, e
-        );
         std::process::exit(1);
     })
 }
@@ -118,4 +109,33 @@ async fn start_station(
 
     println!("\n[Estación {}]: Apagando...", station_id);
     System::current().stop();
+}
+
+
+fn extract_info() -> (u32, String) {
+    let args : Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        eprintln!("Uso: cargo run --bin regional_coord <coord_id> <map_file>");
+        std::process::exit(1);
+    }
+    let coord_id: u32 = match args[1].parse() {
+        Ok(id) => id,
+        Err(_) => {
+            eprintln!("Error: El ID '{}' no es un número válido", args[1]);
+            std::process::exit(1);
+        }
+    };
+    let file_name = args[2].to_string();
+    (coord_id, file_name)
+}
+
+pub fn extract_config_map(file_name: String) -> HashMap<usize, ProcesoInfo> {
+    let config_map = match config::load_config(&file_name) {
+        Ok(map) => map,
+        Err(e) => {
+            eprintln!("[Error]: No se pudo cargar mapa.json: {}", e);
+            std::process::exit(1);
+        }
+    };
+    config_map
 }

@@ -1,15 +1,5 @@
 use crate::config::ProcesoInfo;
-use crate::utils::messages::{
-    ActMsgAddRetries, ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected,
-    ActMsgCentralMessage, ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage,
-    ActMsgRegisterFailedNotifications, ActMsgRegisterPeer, ActMsgRegisterStation,
-    ActMsgRetryNotifyStations, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation,
-    ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest,
-    CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeStation,
-    MsgHandshakeSubserver, MsgNewLeader, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk,
-    PeerToPeerMsg, StationListenerClientType, StationToSubserverMsg, SubserverToCentralMsg,
-    SubserverToStationMsg,
-};
+pub use crate::utils::messages::{ActMsgAddRetries, ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralForceReconnect, ActMsgCentralMessage, ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterFailedNotifications, ActMsgRegisterPeer, ActMsgRegisterStation, ActMsgRetryNotifyStations, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation, ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest, CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeStation, MsgHandshakeSubserver, MsgNewLeader, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, StationListenerClientType, StationToSubserverMsg, SubserverToCentralMsg, SubserverToStationMsg};
 use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType};
 use actix::prelude::*;
 use std::collections::HashMap;
@@ -20,6 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::time::{interval, Instant};
+use crate::utils::messages::MsgCoordinator;
 
 const BULK_TIMEOUT_SECS: u64 = 10;
 const BULK_MIN_AMOUNT: u64 = 2000;
@@ -238,6 +229,18 @@ impl RegionalCoordinator {
         }
         self.waiting_for_ok = false;
         self.notify_stations_new_leader(ctx);
+        println!("[Coord. {}] Notificando al Servidor Central...", self.id);
+        if let Some(central_tx) = &self.central_conn_tx {
+            let central_msg = SubserverToCentralMsg::Coordinator(MsgCoordinator {
+                leader_id: self.id as u32,
+            });
+            if central_tx.try_send(central_msg).is_err() {
+                println!(
+                    "[Coord. {}] Error notificando al Central (canal lleno).",
+                    self.id
+                );
+            }
+        }
     }
 
     /// Notifica a todas las estaciones del mapa que este coordinador es el nuevo líder
@@ -1127,7 +1130,8 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
         );
 
         if let Some(card_cache) = self.card_cache.get_mut(&req.card_id) {
-            let estimated_spent = card_cache.last_known_global_spent + req.amount_price;
+            let unreported_amount = self.unreported_spent.get(&req.card_id).unwrap_or(&0);
+            let estimated_spent = card_cache.last_known_global_spent + unreported_amount + req.amount_price;
             println!("GASTO ESTIMADO: {}", estimated_spent);
             if estimated_spent < card_cache.soft_limit_price {
                 println!(
@@ -1276,14 +1280,18 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                     _ctx.address().do_send(ActMsgCentralForceReconnect(new_addr));
                 }
             }
+            CentralToSubserverMsg::GlobalCacheBulkUpdate(bulk_update) => {
+                println!(
+                    "[Coord. {}] (Cerebro): Recibido GlobalCacheBulkUpdate con {} tarjetas. Aplicando snapshot.",
+                    self.id,
+                    bulk_update.all_cards.len()
+                );
+                self.card_cache = bulk_update.all_cards;
+            }
         }
     }
 }
 
-#[derive(Message)]
-#[rtype(result = "()")]
-/// Mensaje interno: forzar reconexión del coordinador al nuevo líder central.
-pub struct ActMsgCentralForceReconnect(pub SocketAddr);
 
 impl Handler<ActMsgCentralForceReconnect> for RegionalCoordinator {
     type Result = (); fn handle(&mut self, msg: ActMsgCentralForceReconnect, ctx: &mut Context<Self>) -> Self::Result {
@@ -1517,6 +1525,37 @@ impl Handler<ActMsgCentralConnected> for RegionalCoordinator {
             "[Coord. {}] (Cerebro): Conectado al Servidor Central.",
             self.id
         );
+        
+        if !self.pending_risk_checks.is_empty() {
+            println!(
+                "[Coord. {}] (Cerebro): Reenviando {} consultas de riesgo pendientes al nuevo líder...",
+                self.id,
+                self.pending_risk_checks.len()
+            );
+
+            if let Some(central_tx) = &self.central_conn_tx {
+                for ((station_id, t_id), req) in self.pending_risk_checks.iter() {
+                    let query = MsgBalanceCheckQuery {
+                        subserver_id: self.id as u32,
+                        card_id: req.card_id,
+                        transaction_id: *t_id,
+                        station_id: *station_id,
+                        amount_price: req.amount_price,
+                    };
+                    central_tx.try_send(SubserverToCentralMsg::BalanceCheckQuery(query)).ok();
+                }
+            }
+        }
+
+        if self.is_leader {
+            println!("[Coord. {}] (Cerebro): Re-notificando al Central que soy líder...", self.id);
+            if let Some(central_tx) = &self.central_conn_tx {
+                let central_msg = SubserverToCentralMsg::Coordinator(MsgCoordinator {
+                    leader_id: self.id as u32,
+                });
+                central_tx.try_send(central_msg).ok();
+            }
+        }
     }
 }
 

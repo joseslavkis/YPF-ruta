@@ -23,6 +23,7 @@ pub struct Administrator {
     lock_state: AdminLockState,
     is_connected: bool,
     pending_cli_response: Option<oneshot::Sender<()>>,
+    pending_command: Option<AdminToCentralMsg>,
 }
 
 impl Administrator {
@@ -35,6 +36,7 @@ impl Administrator {
             lock_state: AdminLockState::Idle,
             is_connected: false,
             pending_cli_response: None,
+            pending_command: None,
         }
     }
 
@@ -63,14 +65,14 @@ impl Administrator {
             }
         };
 
+        let msg_to_send: Option<AdminToCentralMsg>;
+
         match parts[0] {
             "see" => {
-                let msg = AdminToCentralMsg::RequestData(MsgAdminRequestData {
+                msg_to_send = Some(AdminToCentralMsg::RequestData(MsgAdminRequestData {
                     admin_id: self.id,
                     company_id: self.company_id,
-                });
-                conn_tx.try_send(msg).ok();
-                false
+                }));
             }
             "lock_card" => {
                 if parts.len() < 2 {
@@ -78,15 +80,13 @@ impl Administrator {
                     return true;
                 }
                 if let Ok(card_id) = parts[1].parse::<usize>() {
-                    let msg = AdminToCentralMsg::RequestLock(MsgAdminRequestLock {
+                    msg_to_send = Some(AdminToCentralMsg::RequestLock(MsgAdminRequestLock {
                         admin_id: self.id,
                         resource: LockedResource::Card(card_id),
-                    });
-                    conn_tx.try_send(msg).ok();
-                    false
+                    }));
                 } else {
                     println!("Error: <card_id> debe ser un número.");
-                    true
+                    return true;
                 }
             }
             "set_card" => {
@@ -97,16 +97,14 @@ impl Administrator {
                 if let (Ok(card_id), Ok(new_limit)) =
                     (parts[1].parse::<usize>(), parts[2].parse::<u64>())
                 {
-                    let msg = AdminToCentralMsg::UpdateLimit(MsgAdminUpdateLimit {
+                    msg_to_send = Some(AdminToCentralMsg::UpdateLimit(MsgAdminUpdateLimit {
                         admin_id: self.id,
                         resource: LockedResource::Card(card_id),
                         new_limit,
-                    });
-                    conn_tx.try_send(msg).ok();
-                    false
+                    }));
                 } else {
                     println!("Error: <card_id> o <new_limit> inválidos.");
-                    true
+                    return true;
                 }
             }
             "release_card" => {
@@ -115,16 +113,13 @@ impl Administrator {
                     return true;
                 }
                 if let Ok(card_id) = parts[1].parse::<usize>() {
-                    let msg = AdminToCentralMsg::ReleaseLock(MsgAdminReleaseLock {
+                    msg_to_send = Some(AdminToCentralMsg::ReleaseLock(MsgAdminReleaseLock {
                         admin_id: self.id,
                         resource: LockedResource::Card(card_id),
-                    });
-                    conn_tx.try_send(msg).ok();
-                    self.lock_state = AdminLockState::Idle;
-                    true
+                    }));
                 } else {
                     println!("Error: <card_id> debe ser un número.");
-                    true
+                    return true;
                 }
             }
             "lock_company" => {
@@ -133,15 +128,13 @@ impl Administrator {
                     return true;
                 }
                 if let Ok(company_id) = parts[1].parse::<usize>() {
-                    let msg = AdminToCentralMsg::RequestLock(MsgAdminRequestLock {
+                    msg_to_send = Some(AdminToCentralMsg::RequestLock(MsgAdminRequestLock {
                         admin_id: self.id,
                         resource: LockedResource::Company(company_id),
-                    });
-                    conn_tx.try_send(msg).ok();
-                    false
+                    }));
                 } else {
                     println!("Error: <company_id> debe ser un número.");
-                    true
+                    return true;
                 }
             }
             "set_company" => {
@@ -152,16 +145,14 @@ impl Administrator {
                 if let (Ok(company_id), Ok(new_limit)) =
                     (parts[1].parse::<usize>(), parts[2].parse::<u64>())
                 {
-                    let msg = AdminToCentralMsg::UpdateLimit(MsgAdminUpdateLimit {
+                    msg_to_send = Some(AdminToCentralMsg::UpdateLimit(MsgAdminUpdateLimit {
                         admin_id: self.id,
                         resource: LockedResource::Company(company_id),
                         new_limit,
-                    });
-                    conn_tx.try_send(msg).ok();
-                    false
+                    }));
                 } else {
                     println!("Error: <company_id> o <new_limit> inválidos.");
-                    true
+                    return true;
                 }
             }
             "release_company" => {
@@ -170,16 +161,13 @@ impl Administrator {
                     return true;
                 }
                 if let Ok(company_id) = parts[1].parse::<usize>() {
-                    let msg = AdminToCentralMsg::ReleaseLock(MsgAdminReleaseLock {
+                    msg_to_send = Some(AdminToCentralMsg::ReleaseLock(MsgAdminReleaseLock {
                         admin_id: self.id,
                         resource: LockedResource::Company(company_id),
-                    });
-                    conn_tx.try_send(msg).ok();
-                    self.lock_state = AdminLockState::Idle;
-                    true
+                    }));
                 } else {
                     println!("Error: <company_id> debe ser un número.");
-                    true
+                    return true;
                 }
             }
             "create_company" => {
@@ -190,16 +178,14 @@ impl Administrator {
                 if let (Ok(company_id), Ok(global_limit)) =
                     (parts[1].parse::<usize>(), parts[2].parse::<u64>())
                 {
-                    let msg = AdminToCentralMsg::CreateCompany(MsgAdminCreateCompany {
+                    msg_to_send = Some(AdminToCentralMsg::CreateCompany(MsgAdminCreateCompany {
                         admin_id: self.id,
                         company_id,
                         global_limit,
-                    });
-                    conn_tx.try_send(msg).ok();
-                    false
+                    }));
                 } else {
                     println!("Error: <company_id> o <global_limit> inválidos.");
-                    true
+                    return true;
                 }
             }
             "create_card" => {
@@ -212,32 +198,37 @@ impl Administrator {
                     parts[2].parse::<usize>(),
                     parts[3].parse::<u64>(),
                 ) {
-                    let msg = AdminToCentralMsg::CreateCard(MsgAdminCreateCard {
+                    msg_to_send = Some(AdminToCentralMsg::CreateCard(MsgAdminCreateCard {
                         admin_id: self.id,
                         card_id,
                         company_id,
                         individual_limit,
-                    });
-                    conn_tx.try_send(msg).ok();
-                    false
+                    }));
                 } else {
                     println!("Error: IDs o límite inválidos.");
-                    true
+                    return true;
                 }
             }
-
             _ => {
                 println!("Comando desconocido: '{}'", command);
+                return true;
+            }
+        }
+        if let Some(msg) = msg_to_send {
+            if conn_tx.try_send(msg.clone()).is_ok() {
+                self.pending_command = Some(msg);
+                false
+            } else {
+                println!("\n[Admin {}] Error: Canal de conexión lleno.", self.id);
                 true
             }
+        } else {
+            true
         }
     }
 }
 
-#[derive(Message)]
-#[rtype(result = "()")]
-/// Mensaje interno: forzar reconexión a nueva dirección de líder.
-pub struct ActMsgAdminForceReconnect(pub SocketAddr);
+
 
 impl Actor for Administrator {
     type Context = Context<Self>;
@@ -283,6 +274,14 @@ impl Handler<ActMsgAdminResponse> for Administrator {
             "\n[Admin {}] (Cerebro): Recibida respuesta del Central.",
             self.id
         );
+
+        match &msg.0 {
+            CentralToAdminMsg::NotLeader { .. } | CentralToAdminMsg::LeaderChanged { .. } => {
+            }
+            _ => {
+                self.pending_command = None;
+            }
+        }
 
         match msg.0 {
             CentralToAdminMsg::DataResponse(data) => {
@@ -362,12 +361,16 @@ impl Handler<ActMsgAdminConnected> for Administrator {
     type Result = ();
     fn handle(&mut self, _msg: ActMsgAdminConnected, _ctx: &mut Context<Self>) -> Self::Result {
         self.is_connected = true;
-
-        //opcional pero queda bien todo
-        //self.handle_cli_command("see".to_string());
+        if let Some(cmd) = self.pending_command.clone() {
+            println!("[Admin {}] (Cerebro): Reenviando comando pendiente al nuevo líder...", self.id);
+            if let Some(tx) = &self.conn_tx {
+                if tx.try_send(cmd).is_err() {
+                    println!("[Admin {}] (Cerebro): Error al reenviar comando pendiente (canal lleno).", self.id);
+                }
+            }
+        }
     }
 }
-
 impl Handler<ActMsgToAdminDisconnected> for Administrator {
     type Result = ();
     fn handle(
