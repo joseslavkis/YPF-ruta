@@ -1,4 +1,3 @@
-use crate::central_server::admin_connection::AdminConnection;
 use crate::config::ProcesoInfo;
 use crate::utils::messages::*;
 use crate::utils::types::*;
@@ -11,6 +10,7 @@ use tokio::net::{
     TcpListener, TcpStream,
 };
 use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::time::{interval, Instant};
 pub struct CentralServer {
     id: usize,
     map: HashMap<usize, ProcesoInfo>,
@@ -20,6 +20,12 @@ pub struct CentralServer {
     active_admins: HashMap<u32, Sender<CentralToAdminMsg>>,
     locked_resources: HashMap<LockedResource, u32>,
     lock_wait_queue: HashMap<LockedResource, VecDeque<LockRequest>>,
+    // Cluster (replicas) fields
+    active_peers: HashMap<u32, Sender<CentralPeerWireMsg>>, // otros centrales (multiplex)
+    is_leader: bool,
+    leader_id: Option<usize>,
+    waiting_for_ok: bool,
+    state_version: u64,
 }
 
 impl Actor for CentralServer {
@@ -38,6 +44,27 @@ impl Actor for CentralServer {
             );
             ctx.stop();
         }
+
+        // Lanzar conectores P2P hacia peers con ID menor (igual que coordinador)
+        let self_id = self.id;
+        let cerebro_addr = ctx.address();
+        for (peer_id_usize, info) in &self.map {
+            if *peer_id_usize < self_id && info.role == "central_server" && *peer_id_usize != self_id {
+                let peer_info_clone = info.clone();
+                let cerebro_clone = cerebro_addr.clone();
+                println!("[Central {}] Iniciando tarea de conexión P2P a central peer {}", self_id, peer_id_usize);
+                actix::spawn(async move {
+                    launch_peer_connector(self_id, cerebro_clone, peer_info_clone).await;
+                });
+            }
+        }
+
+        // Programar elección inicial si no hay líder tras breve delay
+        ctx.run_later(std::time::Duration::from_secs(5), |act, ctx| {
+            if act.leader_id.is_none() {
+                act.start_election(ctx);
+            }
+        });
     }
 }
 
@@ -60,6 +87,11 @@ impl CentralServer {
             active_admins: HashMap::new(),
             locked_resources: HashMap::new(),
             lock_wait_queue: HashMap::new(),
+            active_peers: HashMap::new(),
+            is_leader: false,
+            leader_id: None,
+            waiting_for_ok: false,
+            state_version: 0,
         })
     }
 
@@ -72,6 +104,13 @@ impl CentralServer {
                     .parse::<SocketAddr>()
                     .ok()
             })
+    }
+
+    fn get_listen_addr_by_id(&self, id: usize) -> Option<SocketAddr> {
+        self.map
+            .values()
+            .find(|info| info.role == "central_server" && info.id == id)
+            .and_then(|info| format!("{}:{}", info.ip, info.port).parse::<SocketAddr>().ok())
     }
 
     fn create_company(&mut self, admin_tx: &Sender<CentralToAdminMsg>, req: &MsgAdminCreateCompany) {
@@ -94,6 +133,9 @@ impl CentralServer {
                 req.company_id, req.global_limit
             );
             println!("[Central {}] {}", self.id, message);
+            // Replicación líder
+            let ver = self.next_version();
+            self.replicate_if_leader(CentralReplicationMsg::ApplyCompanyCreate { version: ver, company_id: req.company_id, global_limit: req.global_limit });
         }
         if admin_tx.try_send(CentralToAdminMsg::CreateResponse(
             MsgAdminCreateResponse {
@@ -215,6 +257,9 @@ impl CentralServer {
             "[Central {}] Tarjeta {} creada para Compañía {}.",
             self.id, req.card_id, req.company_id
         );
+        // Replicación líder
+        let ver = self.next_version();
+        self.replicate_if_leader(CentralReplicationMsg::ApplyCardCreate { version: ver, card_id: req.card_id, company_id: req.company_id, individual_limit: req.individual_limit });
     }
 
     fn broadcast_card_creation(&self, req: &MsgAdminCreateCard) {
@@ -376,6 +421,9 @@ impl CentralServer {
             );
             self.locked_resources
                 .insert(req.resource.clone(), req.admin_id);
+            // Replicación líder: concesión de lock
+            let ver = self.next_version();
+            self.replicate_if_leader(CentralReplicationMsg::GrantLock { version: ver, resource: req.resource.clone(), owner_admin: req.admin_id });
 
             if admin_conn.try_send(CentralToAdminMsg::LockGranted(
                 MsgAdminLockGranted {
@@ -488,7 +536,8 @@ impl CentralServer {
                 );
             }
         }
-
+        let ver = self.next_version();
+        self.replicate_if_leader(CentralReplicationMsg::ApplyCardLimitUpdate { version: ver, card_id, new_limit });
         (true, None)
     }
 
@@ -524,6 +573,8 @@ impl CentralServer {
         }
 
         company_data.global_limit_price = new_limit;
+        let ver = self.next_version();
+        self.replicate_if_leader(CentralReplicationMsg::ApplyCompanyLimitUpdate { version: ver, company_id, new_limit });
         (true, None)
     }
 
@@ -534,12 +585,16 @@ impl CentralServer {
         );
         if self.locked_resources.get(&req.resource) == Some(&req.admin_id) {
             self.locked_resources.remove(&req.resource);
+            let ver_rel = self.next_version();
+            self.replicate_if_leader(CentralReplicationMsg::ReleaseLock { version: ver_rel, resource: req.resource.clone() });
 
             if let Some(queue) = self.lock_wait_queue.get_mut(&req.resource) {
                 if let Some(next_in_line) = queue.pop_front() {
                     let next_admin_id = next_in_line.admin_id;
                     self.locked_resources
                         .insert(req.resource.clone(), next_admin_id);
+                    let ver_grant = self.next_version();
+                    self.replicate_if_leader(CentralReplicationMsg::GrantLock { version: ver_grant, resource: req.resource.clone(), owner_admin: next_admin_id });
 
                     if let Some(next_admin_conn) = self.active_admins.get(&next_admin_id) {
                         if next_admin_conn.try_send(CentralToAdminMsg::LockGranted(
@@ -554,6 +609,164 @@ impl CentralServer {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Bully Eleccion y Replicacion Logica (similar al RegionalCoordinator) !!!!!!!!!
+    fn start_election(&mut self, ctx: &mut Context<Self>) {
+        if self.waiting_for_ok {
+            println!("[Central {}] Ya esperando OKs, no reinicio elección.", self.id);
+            return;
+        }
+        println!("[Central {}] Iniciando elección Bully...", self.id);
+        self.leader_id = None;
+        let mut any_higher = false;
+        let election_msg = PeerToPeerMsg::Election(self.id as u32);
+        for (peer_id, tx) in &self.active_peers {
+            if *peer_id > self.id as u32 {
+                any_higher = true;
+                if tx.try_send(CentralPeerWireMsg::Peer(election_msg.clone())).is_err() {
+                    println!("[Central {}] Canal lleno al enviar Election a peer {}", self.id, peer_id);
+                }
+            }
+        }
+        if any_higher {
+            self.waiting_for_ok = true;
+            ctx.run_later(std::time::Duration::from_secs(5), |act, ctx| {
+                if act.waiting_for_ok {
+                    ctx.address().do_send(ActMsgElectionTimeout);
+                }
+            });
+        } else {
+            self.become_leader(ctx);
+        }
+    }
+
+    fn become_leader(&mut self, ctx: &mut Context<Self>) {
+        println!("[Central {}] Me convierto en LÍDER del cluster.", self.id);
+        self.is_leader = true;
+        self.leader_id = Some(self.id);
+        self.waiting_for_ok = false;
+        let coordinator_msg = PeerToPeerMsg::Coordinator(self.id as u32);
+        for (peer_id, tx) in &self.active_peers {
+            if tx.try_send(CentralPeerWireMsg::Peer(coordinator_msg.clone())).is_err() {
+                println!("[Central {}] Error enviando Coordinator a peer {}", self.id, peer_id);
+            }
+        }
+        // Notificar a subservidores y admins el nuevo líder
+        if let Some(addr) = self.get_my_listen_addr() {
+            let info = MsgNewLeader { new_leader_id: self.id as u32, new_leader_addr: addr.to_string() };
+            for (sid, tx) in &self.active_subservers {
+                let _ = tx.try_send(CentralToSubserverMsg::NewLeader(info.clone()));
+                println!("[Central {}] Notificando nuevo líder a Subservidor {}", self.id, sid);
+            }
+            for (aid, tx) in &self.active_admins {
+                let _ = tx.try_send(CentralToAdminMsg::LeaderChanged(info.clone()));
+                println!("[Central {}] Notificando nuevo líder a Admin {}", self.id, aid);
+            }
+        }
+        // Enviar snapshot inicial
+        self.broadcast_full_snapshot();
+        // Programar verificación periódica para iniciar elección si líder cae (solo si soy líder?)
+        ctx.run_later(std::time::Duration::from_secs(10), |act, ctx| {
+            if act.is_leader { /* podría enviar heartbeats si se define */ }
+            act.schedule_leader_check(ctx);
+        });
+    }
+
+    fn schedule_leader_check(&self, ctx: &mut Context<Self>) {
+        ctx.run_later(std::time::Duration::from_secs(10), |act, ctx| {
+            if act.leader_id.is_none() {
+                act.start_election(ctx);
+            }
+            act.schedule_leader_check(ctx);
+        });
+    }
+
+    fn broadcast_full_snapshot(&self) {
+        if !self.is_leader { return; }
+        let snapshot = CentralReplicationMsg::FullSnapshot {
+            version: self.state_version,
+            companies: self.all_companies.clone(),
+            cards: self.all_cards.clone(),
+            locked: self.locked_resources.clone(),
+        };
+        for (peer_id, tx) in &self.active_peers {
+            if tx.try_send(CentralPeerWireMsg::Repl(snapshot.clone())).is_err() {
+                println!("[Central {}] Error enviando FullSnapshot a peer {}", self.id, peer_id);
+            }
+        }
+    }
+
+    fn next_version(&mut self) -> u64 { self.state_version += 1; self.state_version }
+
+    fn replicate_if_leader(&self, msg: CentralReplicationMsg) {
+        if !self.is_leader { return; }
+        for (peer_id, tx) in &self.active_peers {
+            if tx.try_send(CentralPeerWireMsg::Repl(msg.clone())).is_err() {
+                println!("[Central {}] Error replicando {:?} a peer {}", self.id, msg, peer_id);
+            }
+        }
+    }
+
+    fn apply_replication(&mut self, rep: CentralReplicationMsg) {
+        match rep {
+            CentralReplicationMsg::FullSnapshot { version, companies, cards, locked } => {
+                if version >= self.state_version {
+                    self.state_version = version;
+                    self.all_companies = companies;
+                    self.all_cards = cards;
+                    self.locked_resources = locked;
+                    println!("[Central {}] Snapshot aplicado (version {}).", self.id, version);
+                }
+            }
+            CentralReplicationMsg::ApplyCompanyCreate { version, company_id, global_limit } => {
+                if version > self.state_version { self.state_version = version; }
+                self.all_companies.entry(company_id).or_insert(CentralCompanyData {
+                    global_limit_price: global_limit,
+                    current_global_spent: 0,
+                    cards_in_company: HashSet::new(),
+                });
+            }
+            CentralReplicationMsg::ApplyCardCreate { version, card_id, company_id, individual_limit } => {
+                if version > self.state_version { self.state_version = version; }
+                let hard_limit = individual_limit; let soft_limit = (hard_limit as f64 * 0.8) as u64;
+                self.all_cards.entry(card_id).or_insert(CentralCardData {
+                    company_id,
+                    individual_limit_price: individual_limit,
+                    current_spent: 0,
+                    soft_limit,
+                    hard_limit,
+                });
+                if let Some(comp) = self.all_companies.get_mut(&company_id) { comp.cards_in_company.insert(card_id); }
+            }
+            CentralReplicationMsg::ApplyCompanyLimitUpdate { version, company_id, new_limit } => {
+                if version > self.state_version { self.state_version = version; }
+                if let Some(c) = self.all_companies.get_mut(&company_id) { c.global_limit_price = new_limit; }
+            }
+            CentralReplicationMsg::ApplyCardLimitUpdate { version, card_id, new_limit } => {
+                if version > self.state_version { self.state_version = version; }
+                if let Some(card) = self.all_cards.get_mut(&card_id) {
+                    card.individual_limit_price = new_limit; card.hard_limit = new_limit; card.soft_limit = (new_limit as f64 * 0.8) as u64;
+                }
+            }
+            CentralReplicationMsg::ApplyBulkSpend { version, bulks } => {
+                if version > self.state_version { self.state_version = version; }
+                for (card_id, amount) in bulks {
+                    if let Some(card) = self.all_cards.get_mut(&card_id) {
+                        card.current_spent += amount;
+                        if let Some(company) = self.all_companies.get_mut(&card.company_id) { company.current_global_spent += amount; }
+                    }
+                }
+            }
+            CentralReplicationMsg::ReleaseLock { version, resource } => {
+                if version > self.state_version { self.state_version = version; }
+                self.locked_resources.remove(&resource);
+            }
+            CentralReplicationMsg::GrantLock { version, resource, owner_admin } => {
+                if version > self.state_version { self.state_version = version; }
+                self.locked_resources.insert(resource, owner_admin);
             }
         }
     }
@@ -619,6 +832,8 @@ impl Handler<ActMsgAdminDisconnected> for CentralServer {
             );
 
             self.locked_resources.remove(&resource);
+            let ver_rel = self.next_version();
+            self.replicate_if_leader(CentralReplicationMsg::ReleaseLock { version: ver_rel, resource: resource.clone() });
 
             if let Some(queue) = self.lock_wait_queue.get_mut(&resource) {
                 if let Some(next_in_line) = queue.pop_front() {
@@ -629,6 +844,8 @@ impl Handler<ActMsgAdminDisconnected> for CentralServer {
                     );
                     self.locked_resources
                         .insert(resource.clone(), next_admin_id);
+                    let ver_grant = self.next_version();
+                    self.replicate_if_leader(CentralReplicationMsg::GrantLock { version: ver_grant, resource: resource.clone(), owner_admin: next_admin_id });
 
                     if let Some(admin_conn) = self.active_admins.get(&next_admin_id) {
                         if admin_conn.try_send(CentralToAdminMsg::LockGranted(
@@ -668,6 +885,16 @@ impl Handler<ActMsgAdminRequest> for CentralServer {
         };
         let admin_tx = admin_tx.clone();
 
+        // Redirección: este nodo no es líder
+        if !self.is_leader {
+            if let Some(leader_id) = self.leader_id {
+                if let Some(addr) = self.get_listen_addr_by_id(leader_id) {
+                    let _ = admin_tx.try_send(CentralToAdminMsg::NotLeader { leader_id: leader_id as u32, leader_addr: addr.to_string() });
+                    return;
+                }
+            }
+        }
+
         match msg.0 {
             AdminToCentralMsg::CreateCompany(req) => self.create_company(&admin_tx, &req),
             AdminToCentralMsg::CreateCard(req) => self.create_card(&admin_tx, &req),
@@ -685,9 +912,21 @@ impl Handler<MsgReportBulk> for CentralServer {
     type Result = ();
 
     fn handle(&mut self, msg: MsgReportBulk, _ctx: &mut Context<Self>) -> Self::Result {
+        if !self.is_leader {
+            if let Some(leader_id) = self.leader_id {
+                if let Some(addr) = self.get_listen_addr_by_id(leader_id) {
+                    if let Some(tx) = self.active_subservers.get(&(msg.subserver_id as u32)) {
+                        let _ = tx.try_send(CentralToSubserverMsg::NotLeader { leader_id: leader_id as u32, leader_addr: addr.to_string() });
+                    }
+                }
+            }
+            return;
+        }
+        let mut repl_bulks: HashMap<usize, u64> = HashMap::new();
         for (card_id, charge_amount) in msg.bulks {
             if let Some(card_data) = self.all_cards.get_mut(&card_id) {
                 card_data.current_spent += charge_amount;
+                repl_bulks.entry(card_id).and_modify(|v| *v += charge_amount).or_insert(charge_amount);
 
                 let company_id = card_data.company_id;
 
@@ -706,6 +945,10 @@ impl Handler<MsgReportBulk> for CentralServer {
                 );
             }
         }
+        if !repl_bulks.is_empty() {
+            let ver = self.next_version();
+            self.replicate_if_leader(CentralReplicationMsg::ApplyBulkSpend { version: ver, bulks: repl_bulks });
+        }
     }
 }
 
@@ -713,10 +956,22 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
     type Result = ();
 
     fn handle(&mut self, msg: MsgBalanceCheckQuery, _ctx: &mut Context<Self>) -> Self::Result {
+        if !self.is_leader {
+            if let Some(leader_id) = self.leader_id {
+                if let Some(addr) = self.get_listen_addr_by_id(leader_id) {
+                    if let Some(sub_tx) = self.active_subservers.get(&msg.subserver_id) {
+                        let _ = sub_tx.try_send(CentralToSubserverMsg::NotLeader { leader_id: leader_id as u32, leader_addr: addr.to_string() });
+                    }
+                    return;
+                }
+            }
+            // Si no conocemos líder, no respondemos -> subservidor reintentará
+        }
         let mut approved = false;
         let mut reason = Some("Tarjeta no encontrada".to_string());
         let mut cache_data: Option<FullCardData> = None;
 
+        let mut replicate_single: Option<(usize,u64)> = None;
         if let Some(card) = self.all_cards.get_mut(&msg.card_id) {
             let estimated_spent = card.current_spent + msg.amount_price;
 
@@ -732,6 +987,7 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
                         self.id, msg.card_id, card.company_id
                     );
                 }
+                replicate_single = Some((msg.card_id, msg.amount_price));
             } else {
                 reason = Some(format!(
                     "Límite individual excedido ({} > {})",
@@ -739,6 +995,12 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
                 ));
             }
             cache_data = Some(card.clone().into());
+        }
+        if let Some((cid, amt)) = replicate_single {
+            let mut one = HashMap::new();
+            one.insert(cid, amt);
+            let ver = self.next_version();
+            self.replicate_if_leader(CentralReplicationMsg::ApplyBulkSpend { version: ver, bulks: one });
         }
 
         let response = MsgBalanceCheckResponse {
@@ -773,6 +1035,102 @@ impl Handler<MsgCoordinator> for CentralServer {
         todo!()
     }
 }
+
+// Handlers cluster réplica !!!!!!!!!!!!!!!!
+impl Handler<ActMsgRegisterCentralPeer> for CentralServer {
+    type Result = ();
+    fn handle(&mut self, msg: ActMsgRegisterCentralPeer, ctx: &mut Context<Self>) -> Self::Result {
+        println!("[Central {}] Peer central {} registrado.", self.id, msg.peer_id);
+        self.active_peers.insert(msg.peer_id, msg.tx);
+        // Si no hay líder conocido, iniciar elección pequeña tras breve delay
+        if self.leader_id.is_none() {
+            ctx.run_later(std::time::Duration::from_millis(200), |act, ctx| {
+                if act.leader_id.is_none() { act.start_election(ctx); }
+            });
+        }
+    }
+}
+
+impl Handler<ActMsgCentralPeerDisconnected> for CentralServer {
+    type Result = (); fn handle(&mut self, msg: ActMsgCentralPeerDisconnected, ctx: &mut Context<Self>) -> Self::Result {
+        println!("[Central {}] Peer central {} desconectado.", self.id, msg.peer_id);
+        self.active_peers.remove(&msg.peer_id);
+        if Some(msg.peer_id as usize) == self.leader_id { println!("[Central {}] Líder desconectado → iniciar elección.", self.id); self.start_election(ctx); }
+    }}
+
+impl Handler<ActMsgElectionTimeout> for CentralServer {
+    type Result = (); fn handle(&mut self, _msg: ActMsgElectionTimeout, ctx: &mut Context<Self>) -> Self::Result {
+        if self.waiting_for_ok { self.become_leader(ctx); } else { println!("[Central {}] Timeout elección pero no esperaba OKs.", self.id); }
+    }}
+
+impl Handler<ActMsgPeerMessage> for CentralServer {
+    type Result = (); fn handle(&mut self, msg: ActMsgPeerMessage, ctx: &mut Context<Self>) -> Self::Result {
+        println!("[Central {}] Mensaje peer {}: {:?}", self.id, msg.peer_id, msg.msg);
+        match msg.msg {
+            PeerToPeerMsg::Election(id) => {
+                if id < self.id as u32 {
+                    if let Some(tx) = self.active_peers.get(&id) { tx.try_send(CentralPeerWireMsg::Peer(PeerToPeerMsg::Ok(self.id as u32))).ok(); }
+                    if self.is_leader { if let Some(tx) = self.active_peers.get(&id) { tx.try_send(CentralPeerWireMsg::Peer(PeerToPeerMsg::Coordinator(self.id as u32))).ok(); } return; }
+                }
+                self.start_election(ctx);
+            }
+            PeerToPeerMsg::Ok(_) => { self.waiting_for_ok = false; self.is_leader = false; }
+            PeerToPeerMsg::Coordinator(id) => {
+                println!("[Central {}] Nuevo líder anunciado: {}", self.id, id);
+                self.leader_id = Some(id as usize);
+                self.is_leader = id == self.id as u32;
+                self.waiting_for_ok = false;
+                // Notificar a clientes el nuevo líder
+                if let Some(addr) = self.get_listen_addr_by_id(id as usize) {
+                    let info = MsgNewLeader { new_leader_id: id, new_leader_addr: addr.to_string() };
+                    for (sid, tx) in &self.active_subservers { let _ = tx.try_send(CentralToSubserverMsg::NewLeader(info.clone())); println!("[Central {}] Anunciando nuevo líder a Subservidor {}", self.id, sid); }
+                    for (aid, tx) in &self.active_admins { let _ = tx.try_send(CentralToAdminMsg::LeaderChanged(info.clone())); println!("[Central {}] Anunciando nuevo líder a Admin {}", self.id, aid); }
+                }
+            }
+            _ => {}
+        }
+    }}
+
+impl Handler<ActMsgApplyReplication> for CentralServer {
+    type Result = (); fn handle(&mut self, msg: ActMsgApplyReplication, _ctx: &mut Context<Self>) -> Self::Result { self.apply_replication(msg.0); }}
+
+// Handler para enviar peer messages manualmente (broadcast)
+impl Handler<ActMsgSendToCentralPeer> for CentralServer {
+    type Result = (); fn handle(&mut self, msg: ActMsgSendToCentralPeer, _ctx: &mut Context<Self>) -> Self::Result {
+        for (_peer_id, tx) in &self.active_peers { tx.try_send(CentralPeerWireMsg::Peer(msg.0.clone())).ok(); }
+    }}
+
+impl Handler<ActMsgQueryLeader> for CentralServer {
+    type Result = Option<usize>;
+    fn handle(&mut self, _msg: ActMsgQueryLeader, _ctx: &mut Context<Self>) -> Self::Result {
+        self.leader_id
+    }
+}
+
+// Consultas internas auxiliares para tests
+#[derive(Message)]
+#[rtype(result = "bool")]
+pub struct ActMsgQueryHasAdmin(pub u32);
+
+impl Handler<ActMsgQueryHasAdmin> for CentralServer {
+    type Result = bool;
+    fn handle(&mut self, msg: ActMsgQueryHasAdmin, _ctx: &mut Context<Self>) -> Self::Result {
+        self.active_admins.contains_key(&msg.0)
+    }
+}
+
+#[derive(Message)]
+#[rtype(result = "bool")]
+pub struct ActMsgQueryHasSubserver(pub u32);
+
+impl Handler<ActMsgQueryHasSubserver> for CentralServer {
+    type Result = bool;
+    fn handle(&mut self, msg: ActMsgQueryHasSubserver, _ctx: &mut Context<Self>) -> Self::Result {
+        self.active_subservers.contains_key(&msg.0)
+    }
+}
+
+// hasta aca
 
 async fn launch_unified_server(central_addr: Addr<CentralServer>, listen_addr: SocketAddr) {
     let listener = match TcpListener::bind(listen_addr).await {
@@ -864,12 +1222,147 @@ async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut strea
 
                     central_addr.do_send(ActMsgAdminDisconnected { admin_id });
                 }
+                CentralServerClientType::CentralPeer => {
+                    let peer_id = handshake.id;
+                    let (tx, rx) = mpsc::channel(100);
+                    central_addr.do_send(ActMsgRegisterCentralPeer { peer_id, tx });
+                    let (reader, writer) = stream.into_split();
+                    run_peer_connection_loop(peer_id, central_addr.clone(), rx, reader, writer).await;
+                    central_addr.do_send(ActMsgCentralPeerDisconnected { peer_id });
+                }
             }
         }
         Err(e) => {
             eprintln!("[Central] Error deserializando handshake: {}", e);
         }
     }
+}
+
+// Conector P2P entre servidores centrales  !!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+async fn launch_peer_connector(
+    central_id: usize,
+    cerebro_addr: Addr<CentralServer>,
+    peer_info: ProcesoInfo,
+) {
+    let peer_id = peer_info.id as u32;
+    let peer_addr: SocketAddr = match format!("{}:{}", peer_info.ip, peer_info.port).parse() {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("[Central {} PeerConn->{}] IP/Puerto inválido: {}", central_id, peer_id, e);
+            return;
+        }
+    };
+
+    loop {
+        println!("[Central {} PeerConn->{}] Intentando conectar a {}...", central_id, peer_id, peer_addr);
+        match TcpStream::connect(peer_addr).await {
+            Ok(mut stream) => {
+                let handshake = MsgHandshakeCentralServer { client_type: CentralServerClientType::CentralPeer, id: central_id as u32 };
+                if let Ok(payload) = bincode::serialize(&handshake) {
+                    let len = payload.len() as u32;
+                    if stream.write_u32(len).await.is_err() || stream.write_all(&payload).await.is_err() || stream.flush().await.is_err() {
+                        println!("[Central {} PeerConn->{}] Error enviando handshake.", central_id, peer_id);
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        continue;
+                    }
+                } else {
+                    println!("[Central {} PeerConn->{}] Error serializando handshake.", central_id, peer_id);
+                    return;
+                }
+                println!("[Central {} PeerConn->{}] Conectado y handshake enviado.", central_id, peer_id);
+                let (tx, rx) = mpsc::channel(100);
+                cerebro_addr.do_send(ActMsgRegisterCentralPeer { peer_id, tx });
+                let (reader, writer) = stream.into_split();
+                run_peer_connection_loop(central_id as u32, cerebro_addr.clone(), rx, reader, writer).await;
+                cerebro_addr.do_send(ActMsgCentralPeerDisconnected { peer_id });
+            }
+            Err(e) => {
+                println!("[Central {} PeerConn->{}] Error al conectar: {}. Reintentando en 5s...", central_id, peer_id, e);
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
+// Bucle P2P para peers centrales (Ping/Pong + mensajes Bully) !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+async fn run_peer_connection_loop(
+    my_id: u32,
+    central_addr: Addr<CentralServer>,
+    mut mpsc_rx: Receiver<CentralPeerWireMsg>,
+    mut reader: OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
+) {
+    println!("[CentralPeerLoop {}] Iniciado.", my_id);
+    let mut last_pong_received = Instant::now();
+    let mut ping_timer = interval(std::time::Duration::from_secs(10));
+    let mut pong_timeout_timer = interval(std::time::Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            Some(msg_to_send) = mpsc_rx.recv() => {
+                if let Ok(payload) = bincode::serialize(&msg_to_send) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        println!("[CentralPeerLoop {}] Error escribiendo payload; desconectando.", my_id);
+                        break;
+                    }
+                }
+            }
+            read_result = reader.read_u32() => {
+                match read_result {
+                    Ok(len) if len > 0 => {
+                        let mut buf = vec![0u8; len as usize];
+                        if reader.read_exact(&mut buf).await.is_err() { println!("[CentralPeerLoop {}] Error leyendo payload; desconectando.", my_id); break; }
+                        match bincode::deserialize::<CentralPeerWireMsg>(&buf) {
+                            Ok(CentralPeerWireMsg::Peer(PeerToPeerMsg::Ping(peer_id))) => {
+                                last_pong_received = Instant::now();
+                                let pong = CentralPeerWireMsg::Peer(PeerToPeerMsg::Pong(my_id));
+                                if let Ok(payload) = bincode::serialize(&pong) {
+                                    let len = payload.len() as u32;
+                                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() { println!("[CentralPeerLoop {}] Error enviando Pong; desconectando.", my_id); break; }
+                                }
+                                central_addr.do_send(ActMsgPeerMessage { peer_id, msg: PeerToPeerMsg::Ping(peer_id) });
+                            }
+                            Ok(CentralPeerWireMsg::Peer(PeerToPeerMsg::Pong(peer_id))) => {
+                                last_pong_received = Instant::now();
+                                central_addr.do_send(ActMsgPeerMessage { peer_id, msg: PeerToPeerMsg::Pong(peer_id) });
+                            }
+                            Ok(CentralPeerWireMsg::Peer(msg)) => {
+                                let peer_id_extracted = match &msg {
+                                    PeerToPeerMsg::Election(id) => *id,
+                                    PeerToPeerMsg::Ok(id) => *id,
+                                    PeerToPeerMsg::Coordinator(id) => *id,
+                                    PeerToPeerMsg::Ping(id) => *id,
+                                    PeerToPeerMsg::Pong(id) => *id,
+                                    PeerToPeerMsg::ReadLoopFailed() => my_id,
+                                };
+                                central_addr.do_send(ActMsgPeerMessage { peer_id: peer_id_extracted, msg });
+                            }
+                            Ok(CentralPeerWireMsg::Repl(rep)) => {
+                                central_addr.do_send(ActMsgApplyReplication(rep));
+                            }
+                            Err(e) => println!("[CentralPeerLoop {}] Error deserializando CentralPeerWireMsg: {}", my_id, e),
+                        }
+                    }
+                    _ => { println!("[CentralPeerLoop {}] Conexión cerrada por peer.", my_id); break; }
+                }
+            }
+            _ = ping_timer.tick() => {
+                let ping = CentralPeerWireMsg::Peer(PeerToPeerMsg::Ping(my_id));
+                if let Ok(payload) = bincode::serialize(&ping) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() { println!("[CentralPeerLoop {}] Error enviando Ping; desconectando.", my_id); break; }
+                }
+            }
+            _ = pong_timeout_timer.tick() => {
+                if last_pong_received.elapsed() > std::time::Duration::from_secs(15) {
+                    println!("[CentralPeerLoop {}] Timeout de Pong; desconectando.", my_id);
+                    break;
+                }
+            }
+        }
+    }
+    println!("[CentralPeerLoop {}] Detenido.", my_id);
 }
 
 async fn run_admin_connection_loop(
@@ -975,4 +1468,181 @@ async fn run_subserver_connection_loop(
         }
     }
     println!("[SubserverLoop {}] Detenido.", subserver_id);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProcesoInfo;
+    use std::net::Ipv4Addr;
+    use crate::utils::messages::ActMsgQueryLeader;
+
+    fn mk_proc(id: usize, role: &str, port: u16) -> ProcesoInfo {
+        ProcesoInfo { id, role: role.to_string(), ip: Ipv4Addr::new(127,0,0,1), port }
+    }
+
+    #[test]
+    fn apply_replication_full_and_incrementals() {
+        let mut map = HashMap::new();
+        map.insert(1, mk_proc(1, "central_server", 18001));
+        let mut cs = CentralServer::new(1, map).unwrap();
+
+        let mut companies = HashMap::new();
+        let mut cards = HashMap::new();
+        companies.insert(10, CentralCompanyData { global_limit_price: 5000, current_global_spent: 0, cards_in_company: HashSet::new() });
+        cards.insert(100, CentralCardData { company_id: 10, individual_limit_price: 1000, current_spent: 0, soft_limit: 800, hard_limit: 1000 });
+        let snap = CentralReplicationMsg::FullSnapshot { version: 1, companies: companies.clone(), cards: cards.clone(), locked: HashMap::new() };
+        cs.apply_replication(snap);
+        assert_eq!(cs.state_version, 1);
+        assert_eq!(cs.all_companies.len(), 1);
+        assert_eq!(cs.all_cards.len(), 1);
+
+        // incrementa el limite de la tarjeta
+        cs.apply_replication(CentralReplicationMsg::ApplyCardLimitUpdate { version: 2, card_id: 100, new_limit: 1500 });
+        assert_eq!(cs.state_version, 2);
+        assert_eq!(cs.all_cards.get(&100).unwrap().individual_limit_price, 1500);
+
+        // incrementa el limite de la empresa
+        cs.apply_replication(CentralReplicationMsg::ApplyCompanyLimitUpdate { version: 3, company_id: 10, new_limit: 9000 });
+        assert_eq!(cs.state_version, 3);
+        assert_eq!(cs.all_companies.get(&10).unwrap().global_limit_price, 9000);
+
+        // incrementa el gasto bulk
+        let mut bulks = HashMap::new(); bulks.insert(100, 200);
+        cs.apply_replication(CentralReplicationMsg::ApplyBulkSpend { version: 4, bulks });
+        assert_eq!(cs.state_version, 4);
+        assert_eq!(cs.all_cards.get(&100).unwrap().current_spent, 200);
+
+        // locks
+        let res = LockedResource::Company(10);
+        cs.apply_replication(CentralReplicationMsg::GrantLock { version: 5, resource: res.clone(), owner_admin: 77 });
+        assert_eq!(cs.locked_resources.get(&res), Some(&77));
+        cs.apply_replication(CentralReplicationMsg::ReleaseLock { version: 6, resource: res.clone() });
+        assert!(cs.locked_resources.get(&res).is_none());
+    }
+
+    #[actix_rt::test]
+    async fn bully_election_highest_id_becomes_leader() {
+        // Creamos un mapa con 3 servidores centrales con diferentes IDs
+        let mut base: HashMap<usize, ProcesoInfo> = HashMap::new();
+        base.insert(1, mk_proc(1, "central_server", 18101));
+        base.insert(6, mk_proc(6, "central_server", 18106));
+        base.insert(7, mk_proc(7, "central_server", 18107));
+
+        let cs1 = CentralServer::new(1, base.clone()).unwrap().start();
+        let cs6 = CentralServer::new(6, base.clone()).unwrap().start();
+        let cs7 = CentralServer::new(7, base.clone()).unwrap().start();
+
+        // Esperar un tiempo para conectores + elección (delay inicial 5s + margen)
+        actix_rt::time::sleep(std::time::Duration::from_secs(7)).await;
+
+        let l1 = cs1.send(ActMsgQueryLeader).await.unwrap();
+        let l6 = cs6.send(ActMsgQueryLeader).await.unwrap();
+        let l7 = cs7.send(ActMsgQueryLeader).await.unwrap();
+
+        assert_eq!(l1, Some(7));
+        assert_eq!(l6, Some(7));
+        assert_eq!(l7, Some(7));
+    }
+
+    #[actix_rt::test]
+    async fn redirect_notleader_admin_and_subserver() {
+        let mut base: HashMap<usize, ProcesoInfo> = HashMap::new();
+        base.insert(2, mk_proc(2, "central_server", 18112));
+        base.insert(9, mk_proc(9, "central_server", 18119)); // Este tendria que ser lider
+
+        let cs2 = CentralServer::new(2, base.clone()).unwrap().start(); // replica, luego de la eleccion
+        let _cs9 = CentralServer::new(9, base.clone()).unwrap().start(); // lider candidato
+
+        // Registrar admin y subservidor en la replica (2)
+        use tokio::sync::mpsc::channel;
+        let (admin_tx, mut admin_rx) = channel(10);
+        cs2.do_send(ActMsgRegisterAdmin { admin_id: 500, tx: admin_tx });
+        let (sub_tx, mut sub_rx) = channel(10);
+        cs2.do_send(ActMsgRegisterSubserver { subserver_id: 700, tx: sub_tx });
+
+        // Esperar elección (delay inicial 5s + margen)
+        actix_rt::time::sleep(std::time::Duration::from_secs(7)).await;
+        let leader_2 = cs2.send(ActMsgQueryLeader).await.unwrap();
+        assert_eq!(leader_2, Some(9)); // confirmar que la replica reconoce líder 9
+
+        // Drenar mensajes previos (LeaderChanged/NewLeader) antes de probar redirección
+        while let Ok(res) = tokio::time::timeout(std::time::Duration::from_millis(50), admin_rx.recv()).await {
+            if res.is_none() { break; }
+        }
+        while let Ok(res) = tokio::time::timeout(std::time::Duration::from_millis(50), sub_rx.recv()).await {
+            if res.is_none() { break; }
+        }
+
+        // Enviar request admin a la replica -> debe responder NotLeader
+        cs2.do_send(ActMsgAdminRequest(AdminToCentralMsg::RequestData(MsgAdminRequestData { admin_id: 500, company_id: 999 })));
+        let admin_msg = tokio::time::timeout(std::time::Duration::from_secs(2), admin_rx.recv()).await.expect("timeout admin recv").expect("admin channel closed");
+        match admin_msg {
+            CentralToAdminMsg::NotLeader { leader_id, .. } => assert_eq!(leader_id, 9),
+            _ => panic!("Esperaba NotLeader"),
+        }
+
+        // Enviar query de balance a la replica -> debe responder NotLeader
+        cs2.do_send(MsgBalanceCheckQuery { subserver_id: 700, card_id: 12345, transaction_id: 1, station_id: 42, amount_price: 10 });
+        let sub_msg = tokio::time::timeout(std::time::Duration::from_secs(2), sub_rx.recv()).await.expect("timeout sub recv").expect("sub channel closed");
+        match sub_msg {
+            CentralToSubserverMsg::NotLeader { leader_id, .. } => assert_eq!(leader_id, 9),
+            _ => panic!("Esperaba NotLeader para subservidor"),
+        }
+    }
+
+    #[actix_rt::test]
+    async fn broadcast_leader_change_to_clients() {
+        let mut base: HashMap<usize, ProcesoInfo> = HashMap::new();
+        base.insert(3, mk_proc(3, "central_server", 18113));
+        base.insert(11, mk_proc(11, "central_server", 18111)); // líder esperado
+
+        let cs3 = CentralServer::new(3, base.clone()).unwrap().start();
+        let cs11 = CentralServer::new(11, base.clone()).unwrap().start();
+
+        // Registrar admin y subservidor en ambos nodos ANTES de la elección
+        use tokio::sync::mpsc::channel;
+        let (admin_tx_3, mut admin_rx_3) = channel(10);
+        cs3.do_send(ActMsgRegisterAdmin { admin_id: 800, tx: admin_tx_3 });
+        let (sub_tx_3, mut sub_rx_3) = channel(10);
+        cs3.do_send(ActMsgRegisterSubserver { subserver_id: 801, tx: sub_tx_3 });
+
+        let (admin_tx_11, mut admin_rx_11) = channel(10);
+        cs11.do_send(ActMsgRegisterAdmin { admin_id: 900, tx: admin_tx_11 });
+        let (sub_tx_11, mut sub_rx_11) = channel(10);
+        cs11.do_send(ActMsgRegisterSubserver { subserver_id: 901, tx: sub_tx_11 });
+
+        // Esperar elección
+        actix_rt::time::sleep(std::time::Duration::from_secs(7)).await;
+        let leader_3 = cs3.send(ActMsgQueryLeader).await.unwrap();
+        let leader_11 = cs11.send(ActMsgQueryLeader).await.unwrap();
+        assert_eq!(leader_3, Some(11));
+        assert_eq!(leader_11, Some(11));
+
+        // Cada nodo debe haber enviado broadcast a SUS clientes
+        // Replica (3) debe haber recibido LeaderChanged y NewLeader en sus canales
+        let mut saw_admin_leader_changed_3 = false;
+        let mut saw_sub_new_leader_3 = false;
+        while let Ok(Some(msg)) = tokio::time::timeout(std::time::Duration::from_millis(100), admin_rx_3.recv()).await {
+            if let CentralToAdminMsg::LeaderChanged(info) = msg { if info.new_leader_id == 11 { saw_admin_leader_changed_3 = true; break; } }
+        }
+        while let Ok(Some(msg)) = tokio::time::timeout(std::time::Duration::from_millis(100), sub_rx_3.recv()).await {
+            if let CentralToSubserverMsg::NewLeader(info) = msg { if info.new_leader_id == 11 { saw_sub_new_leader_3 = true; break; } }
+        }
+        assert!(saw_admin_leader_changed_3, "Follower admin no recibió LeaderChanged");
+        assert!(saw_sub_new_leader_3, "Follower subservidor no recibió NewLeader");
+
+        // Líder (11) también debe haber enviado broadcast a SUS clientes
+        let mut saw_admin_leader_changed_11 = false;
+        let mut saw_sub_new_leader_11 = false;
+        while let Ok(Some(msg)) = tokio::time::timeout(std::time::Duration::from_millis(100), admin_rx_11.recv()).await {
+            if let CentralToAdminMsg::LeaderChanged(info) = msg { if info.new_leader_id == 11 { saw_admin_leader_changed_11 = true; break; } }
+        }
+        while let Ok(Some(msg)) = tokio::time::timeout(std::time::Duration::from_millis(100), sub_rx_11.recv()).await {
+            if let CentralToSubserverMsg::NewLeader(info) = msg { if info.new_leader_id == 11 { saw_sub_new_leader_11 = true; break; } }
+        }
+        assert!(saw_admin_leader_changed_11, "Líder admin no recibió LeaderChanged propio");
+        assert!(saw_sub_new_leader_11, "Líder subservidor no recibió NewLeader propio");
+    }
 }

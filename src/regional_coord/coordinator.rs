@@ -74,6 +74,7 @@ pub struct RegionalCoordinator {
     central_conn_tx: Option<Sender<SubserverToCentralMsg>>,
     waiting_for_ok: bool,
     pending_station_notifications: Vec<StationNotificationRetry>,
+    central_override_addr: Option<SocketAddr>,
 }
 
 impl RegionalCoordinator {
@@ -109,6 +110,7 @@ impl RegionalCoordinator {
             central_conn_tx: None,
             waiting_for_ok: false,
             pending_station_notifications: Vec::new(),
+            central_override_addr: None,
         })
     }
 
@@ -124,14 +126,9 @@ impl RegionalCoordinator {
 
     /// Obtiene la dirección del Servidor Central desde el mapa de procesos.
     fn get_central_server_addr(&self) -> Option<SocketAddr> {
-        self.map
-            .values()
-            .find(|info| info.role == "central_server")
-            .and_then(|info| {
-                format!("{}:{}", info.ip, info.port)
-                    .parse::<SocketAddr>()
-                    .ok()
-            })
+        if let Some(addr) = self.central_override_addr { return Some(addr); }
+        self.map.values().find(|info| info.role == "central_server")
+            .and_then(|info| format!("{}:{}", info.ip, info.port).parse::<SocketAddr>().ok())
     }
 
     /// Programa verificaciones periódicas para el envío de reportes en lote (bulk).
@@ -1261,7 +1258,42 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                 );
                 self.card_cache.insert(update.card_id, update.data);
             }
+            CentralToSubserverMsg::NotLeader { leader_id, leader_addr } => {
+                println!(
+                    "[Coord. {}] (Cerebro): Redirigido: líder {} en {}.",
+                    self.id, leader_id, leader_addr
+                );
+                if let Ok(new_addr) = leader_addr.parse::<SocketAddr>() {
+                    _ctx.address().do_send(ActMsgCentralForceReconnect(new_addr));
+                }
+            }
+            CentralToSubserverMsg::NewLeader(info) => {
+                println!(
+                    "[Coord. {}] (Cerebro): Nuevo líder {} en {} (broadcast).",
+                    self.id, info.new_leader_id, info.new_leader_addr
+                );
+                if let Ok(new_addr) = info.new_leader_addr.parse::<SocketAddr>() {
+                    _ctx.address().do_send(ActMsgCentralForceReconnect(new_addr));
+                }
+            }
         }
+    }
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Mensaje interno: forzar reconexión del coordinador al nuevo líder central.
+pub struct ActMsgCentralForceReconnect(pub SocketAddr);
+
+impl Handler<ActMsgCentralForceReconnect> for RegionalCoordinator {
+    type Result = (); fn handle(&mut self, msg: ActMsgCentralForceReconnect, ctx: &mut Context<Self>) -> Self::Result {
+        if self.central_override_addr == Some(msg.0) { return; }
+        println!("[Coord. {}] Forzando reconexión al Servidor Central líder en {}", self.id, msg.0);
+        self.central_override_addr = Some(msg.0);
+        let (tx, rx) = mpsc::channel(100);
+        self.central_conn_tx = Some(tx);
+        let coord_id = self.id; let actor_addr = ctx.address(); let addr = msg.0;
+        actix::spawn(launch_central_connector(coord_id, actor_addr, addr, rx));
     }
 }
 

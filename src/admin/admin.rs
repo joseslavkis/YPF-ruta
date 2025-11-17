@@ -234,6 +234,11 @@ impl Administrator {
     }
 }
 
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Mensaje interno: forzar reconexión a nueva dirección de líder.
+pub struct ActMsgAdminForceReconnect(pub SocketAddr);
+
 impl Actor for Administrator {
     type Context = Context<Self>;
 
@@ -311,11 +316,45 @@ impl Handler<ActMsgAdminResponse> for Administrator {
                     println!("ERROR: {}", resp.message);
                 }
             }
+            CentralToAdminMsg::NotLeader { leader_id, leader_addr } => {
+                println!(
+                    "[Admin {}] Redirigido: líder {} en {}.",
+                    self.id, leader_id, leader_addr
+                );
+                if let Ok(new_addr) = leader_addr.parse::<SocketAddr>() {
+                    // Enviar mensaje interno para forzar reconexión
+                    _ctx.address().do_send(ActMsgAdminForceReconnect(new_addr));
+                }
+            }
+            CentralToAdminMsg::LeaderChanged(info) => {
+                println!(
+                    "[Admin {}] Nuevo líder {} en {} (broadcast).",
+                    self.id, info.new_leader_id, info.new_leader_addr
+                );
+                if let Ok(new_addr) = info.new_leader_addr.parse::<SocketAddr>() {
+                    _ctx.address().do_send(ActMsgAdminForceReconnect(new_addr));
+                }
+            }
         }
 
         if let Some(tx) = self.pending_cli_response.take() {
             let _ = tx.send(());
         }
+    }
+}
+
+impl Handler<ActMsgAdminForceReconnect> for Administrator {
+    type Result = (); fn handle(&mut self, msg: ActMsgAdminForceReconnect, ctx: &mut Context<Self>) -> Self::Result {
+        if self.central_addr == msg.0 { return; }
+        println!("[Admin {}] Forzando reconexión a nuevo líder en {}", self.id, msg.0);
+        self.central_addr = msg.0;
+        self.is_connected = false;
+        // Crear nuevo canal y lanzar nuevo conector
+        let (tx, rx) = mpsc::channel(100);
+        self.conn_tx = Some(tx);
+        let admin_id = self.id;
+        let addr = self.central_addr;
+        actix::spawn(launch_admin_connector(admin_id, ctx.address(), addr, rx));
     }
 }
 

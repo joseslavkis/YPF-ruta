@@ -50,6 +50,7 @@ pub enum SubserverClientType {
 pub enum CentralServerClientType {
     RegionalCoordinator,
     AdminClient,
+    CentralPeer,
 }
 
 /// Estado de una tarjeta mantenido por el servidor central.

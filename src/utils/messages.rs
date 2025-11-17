@@ -100,6 +100,10 @@ pub enum CentralToAdminMsg {
     LockDenied(MsgAdminLockDenied),
     UpdateResponse(MsgAdminUpdateResponse),
     CreateResponse(MsgAdminCreateResponse),
+    // Follower redirect: el nodo no es líder, incluye nuevo líder y su addr
+    NotLeader { leader_id: u32, leader_addr: String },
+    // Broadcast de cambio de líder: informativo para reconectar
+    LeaderChanged(MsgNewLeader),
 }
 
 // task de STDIN -> Cerebro del admin
@@ -243,7 +247,10 @@ pub enum SubserverToCentralMsg {
 pub enum CentralToSubserverMsg {
     BalanceCheckResponse(MsgBalanceCheckResponse),
     GlobalCacheUpdate(MsgGlobalCacheUpdate),
-    //todo: mas mensajes
+    // Follower redirect: indica a qué líder reconectar
+    NotLeader { leader_id: u32, leader_addr: String },
+    // Broadcast de cambio de líder
+    NewLeader(MsgNewLeader),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -292,6 +299,68 @@ pub enum PeerToPeerMsg {
 #[rtype(result = "()")]
 /// Timer interno: expiró el tiempo de espera para recibir OK en elección Bully.
 pub struct ActMsgElectionTimeout;
+
+// ====== Mensajes para réplica de servidores centrales (cluster Bully) ======
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+/// Mensajes que viajan por el socket P2P entre servidores centrales (multiplex Peer / Replicación).
+pub enum CentralPeerWireMsg {
+    Peer(PeerToPeerMsg),
+    Repl(CentralReplicationMsg),
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Registro de peer central (cluster de servidores centrales) tras establecer canal interno.
+pub struct ActMsgRegisterCentralPeer {
+    pub peer_id: u32,
+    pub tx: Sender<CentralPeerWireMsg>,
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Señal: peer central desconectado del cluster.
+pub struct ActMsgCentralPeerDisconnected {
+    pub peer_id: u32,
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Enviar mensaje de elección/latido a peer central.
+pub struct ActMsgSendToCentralPeer(pub PeerToPeerMsg);
+
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Enviar mensaje de replicación a todos los peers (solo líder).
+pub struct ActMsgBroadcastReplication(pub CentralReplicationMsg);
+
+#[derive(Message)]
+#[rtype(result = "Option<usize>")]
+/// Query interno: obtener id del líder conocido por esta réplica.
+pub struct ActMsgQueryLeader;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+/// Mensajes de replicación de estado del Central (snapshot y mutaciones).
+pub enum CentralReplicationMsg {
+    FullSnapshot {
+        version: u64,
+        companies: HashMap<usize, CentralCompanyData>,
+        cards: HashMap<usize, CentralCardData>,
+        locked: HashMap<LockedResource, u32>,
+    },
+    ApplyCompanyCreate { version: u64, company_id: usize, global_limit: u64 },
+    ApplyCardCreate { version: u64, card_id: usize, company_id: usize, individual_limit: u64 },
+    ApplyCompanyLimitUpdate { version: u64, company_id: usize, new_limit: u64 },
+    ApplyCardLimitUpdate { version: u64, card_id: usize, new_limit: u64 },
+    ApplyBulkSpend { version: u64, bulks: HashMap<usize, u64> },
+    ReleaseLock { version: u64, resource: LockedResource },
+    GrantLock { version: u64, resource: LockedResource, owner_admin: u32 },
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Mensaje interno: aplicar replicación entrante en réplica.
+pub struct ActMsgApplyReplication(pub CentralReplicationMsg);
 
 #[derive(Message)]
 #[rtype(result = "()")]
