@@ -1002,7 +1002,11 @@ impl Handler<MsgReportBulk> for CentralServer {
             }
             return;
         }
+        let subserver_id = msg.subserver_id;
+        let bulk_id = msg.bulk_id;
+        let mut success = true;
         let mut repl_bulks: HashMap<usize, u64> = HashMap::new();
+        
         for (card_id, charge_amount) in msg.bulks {
             if let Some(card_data) = self.all_cards.get_mut(&card_id) {
                 card_data.current_spent += charge_amount;
@@ -1023,11 +1027,22 @@ impl Handler<MsgReportBulk> for CentralServer {
                     "[Central {}] Advertencia: Se recibió un reporte Bulk para card_id {} desconocida (ignorado).",
                     self.id, card_id
                 );
+                success = false;
             }
         }
         if !repl_bulks.is_empty() {
             let ver = self.next_version();
             self.replicate_if_leader(CentralReplicationMsg::ApplyBulkSpend { version: ver, bulks: repl_bulks });
+        }
+        if let Some(tx) = self.active_subservers.get(&(subserver_id as u32)) {
+            let ack_msg = CentralToSubserverMsg::BulkAck(MsgBulkAck {
+                subserver_id: subserver_id as u32,
+                bulk_id,
+                success,
+            });
+            if tx.try_send(ack_msg).is_err() {
+                println!("[Central {}] Error enviando BulkAck ID {} a Subservidor {} (canal lleno).", self.id, bulk_id, subserver_id);
+            }
         }
     }
 }

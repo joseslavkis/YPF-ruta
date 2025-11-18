@@ -11,9 +11,10 @@ pub use crate::utils::messages::{
     MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, StationListenerClientType,
     StationToSubserverMsg, SubserverToCentralMsg, SubserverToStationMsg,
 };
-use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType, MAX_RETRY_DELAY};
+use crate::utils::types::{BulkId, CentralServerClientType, FullCardData, PendingBulk, SubserverClientType, BULK_ACK_TIMEOUT_SECS, BULK_MIN_AMOUNT, BULK_TIMEOUT_SECS, MAX_RETRY_DELAY};
 use actix::prelude::*;
 use std::collections::HashMap;
+use std::mem::take;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,10 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::time::{interval, Instant};
-use crate::utils::messages::MsgCoordinator;
-
-const BULK_TIMEOUT_SECS: u64 = 10;
-const BULK_MIN_AMOUNT: u64 = 2000;
+use crate::utils::messages::{ActMsgBulkRetry, MsgCoordinator};
 
 #[derive(Debug, Clone)]
 pub struct StationNotificationRetry {
@@ -73,6 +71,8 @@ pub struct RegionalCoordinator {
     pending_station_notifications: Vec<StationNotificationRetry>,
     central_connections: HashMap<usize, Sender<SubserverToCentralMsg>>,
     current_leader_id: Option<usize>,//leader id de los servers centrales
+    pending_bulks: HashMap<BulkId, PendingBulk>,
+    bulk_id_counter: BulkId,
 }
 
 impl RegionalCoordinator {
@@ -108,6 +108,8 @@ impl RegionalCoordinator {
             pending_station_notifications: Vec::new(),
             central_connections: HashMap::new(),
             current_leader_id: None,
+            pending_bulks: HashMap::new(),
+            bulk_id_counter: 1,
         })
     }
 
@@ -118,6 +120,13 @@ impl RegionalCoordinator {
                 .parse::<SocketAddr>()
                 .ok()
         })
+    }
+
+    fn schedule_bulk_ack_check(&self, ctx: &mut Context<Self>) {
+        ctx.run_later(Duration::from_secs(5), |act, ctx| {
+            ctx.address().do_send(ActMsgBulkRetry);
+            act.schedule_bulk_ack_check(ctx);
+        });
     }
 
     fn ensure_connection_to_leader(&mut self, leader_id: usize, addr: Option<SocketAddr>, ctx: &mut Context<Self>) {
@@ -178,20 +187,35 @@ impl RegionalCoordinator {
         if !force && total < BULK_MIN_AMOUNT {
             return;
         }
-        for (card_id, amount) in &self.unreported_spent {
+
+        let current_bulk_id = self.bulk_id_counter;
+        self.bulk_id_counter += 1;
+        let bulk_to_send = take(&mut self.unreported_spent);
+
+        for (card_id, amount) in &bulk_to_send {
             if let Some(cache) = self.card_cache.get_mut(card_id) {
                 cache.last_known_global_spent += amount;
             }
         }
-        println!("[Coord {}]: Enviando bulk de gastos al Servidor Central {:?}... con unreported spent {:?}", 
-                 self.id, self.current_leader_id, self.unreported_spent);
+
+        let pending = PendingBulk {
+            bulk_id: current_bulk_id,
+            bulks: bulk_to_send.clone(),
+            timestamp: Instant::now(),
+        };
+        self.pending_bulks.insert(current_bulk_id, pending);
+
+
+        println!("[Coord {}]: Enviando bulk ID {} al Servidor Central...",
+                 self.id, current_bulk_id);
+
         let bulk_msg = SubserverToCentralMsg::ReportBulk(MsgReportBulk {
             subserver_id: self.id,
-            bulks: self.unreported_spent.clone(),
+            bulk_id: current_bulk_id,
+            bulks: bulk_to_send,
         });
 
         self.send_to_leader(bulk_msg);
-        self.unreported_spent.clear();
     }
 
     fn start_election(&mut self, ctx: &mut Context<Self>) {
@@ -396,9 +420,10 @@ impl Actor for RegionalCoordinator {
                 ));
             }
         }
-
+        
         self.schedule_bulk_timeout_check(ctx);
-
+        self.schedule_bulk_ack_check(ctx);
+        
         ctx.run_later(Duration::from_secs(5), |act, ctx| {
             if act.leader_id.is_none() {
                 act.start_election(ctx);
@@ -920,6 +945,19 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                 self.current_leader_id = Some(new_id);
                 self.ensure_connection_to_leader(new_id, info.new_leader_addr.parse().ok(), ctx);
             }
+            CentralToSubserverMsg::BulkAck(ack) => {
+                if ack.success {
+                    println!("[Coord {}] ACK recibido para Bulk ID {}. Limpiando pendientes.", self.id, ack.bulk_id);
+                    self.pending_bulks.remove(&ack.bulk_id);
+                } else {
+                    if let Some(failed_bulk) = self.pending_bulks.remove(&ack.bulk_id) {
+                        println!("[Coord {}] Fallo reportado para Bulk ID {}. Reinsertando en unreported_spent para reintento.", self.id, ack.bulk_id);
+                        for (card_id, amount) in failed_bulk.bulks {
+                            *self.unreported_spent.entry(card_id).or_default() += amount;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -984,6 +1022,38 @@ impl Handler<ActMsgCentralConnected> for RegionalCoordinator {
         }
         if self.is_leader {
             self.send_to_leader(SubserverToCentralMsg::Coordinator(MsgCoordinator { leader_id: self.id as u32 }));
+        }
+    }
+}
+
+impl Handler<ActMsgBulkRetry> for RegionalCoordinator {
+    type Result = ();
+    fn handle(&mut self, _msg: ActMsgBulkRetry, _ctx: &mut Context<Self>) -> Self::Result {
+        if self.pending_bulks.is_empty() {
+            return;
+        }
+
+        let timeout_limit = Duration::from_secs(BULK_ACK_TIMEOUT_SECS);
+        let mut bulks_to_retry: Vec<BulkId> = Vec::new();
+
+        for (bulk_id, pending) in &self.pending_bulks {
+            if pending.timestamp.elapsed() >= timeout_limit {
+                bulks_to_retry.push(*bulk_id);
+            }
+        }
+
+        for bulk_id in bulks_to_retry {
+            if let Some(failed_bulk) = self.pending_bulks.remove(&bulk_id) {
+                println!("[Coord {}] TIMEOUT para Bulk ID {}. Reinyectando data de gasto para reintento.", self.id, bulk_id);
+
+                for (card_id, amount) in failed_bulk.bulks {
+                    *self.unreported_spent.entry(card_id).or_default() += amount;
+                }
+            }
+        }
+
+        if !self.unreported_spent.is_empty() {
+            self.send_bulk_if_needed(true);
         }
     }
 }

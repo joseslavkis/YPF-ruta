@@ -3,7 +3,7 @@ pub(crate) use crate::utils::types::{
     CentralCardData, CentralCompanyData, Fuel, FullCardData, LockedResource, OfflineSale,
     StationCardCache,
 };
-use crate::utils::types::{CentralServerClientType, SubserverClientType};
+use crate::utils::types::{BulkId, CentralServerClientType, SubserverClientType};
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -269,6 +269,7 @@ pub enum CentralToSubserverMsg {
     NotLeader { leader_id: u32, leader_addr: String },
     // Broadcast de cambio de líder
     NewLeader(MsgNewLeader),
+    BulkAck(MsgBulkAck),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -595,11 +596,22 @@ pub struct MsgSyncAck {
 #[derive(Message)]
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
-/// Subservidor -> Central (TCP): Reporte periódico acumulado de gastos por tarjeta.
 pub struct MsgReportBulk {
     pub subserver_id: usize,
-    pub bulks: HashMap<usize, u64>, //(card_id, monto_a_reportar)
+    pub bulk_id: BulkId,
+    pub bulks: HashMap<usize, u64>,
 }
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct MsgBulkAck {
+    pub subserver_id: u32,
+    pub bulk_id: BulkId,
+    pub success: bool,
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgBulkRetry;
 
 //mensajes actix interno
 //oreja del subserver --> cerebro del subserver

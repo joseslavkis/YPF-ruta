@@ -1,11 +1,22 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use tokio::time::Instant;
 
 pub type CardId = usize;
 pub type CompanyId = usize;
 pub type StationId = usize;
 pub type AdminId = usize;
+pub type BulkId = u64;
+#[derive(Debug, Clone)]
+pub struct PendingBulk {
+    pub bulk_id: BulkId,
+    pub bulks: HashMap<usize, u64>,
+    pub timestamp: Instant,
+}
+pub const BULK_TIMEOUT_SECS: u64 = 10;
+pub const BULK_ACK_TIMEOUT_SECS: u64 = 30;
+pub const BULK_MIN_AMOUNT: u64 = 2000;
 pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// Información del combustible elegido en una solicitud de carga.
