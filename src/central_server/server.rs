@@ -34,8 +34,9 @@ impl Actor for CentralServer {
     fn started(&mut self, ctx: &mut Self::Context) {
         if let Some(listen_addr) = self.get_my_listen_addr() {
             let addr = ctx.address();
+            let id = self.id;
             actix::spawn(async move {
-                launch_unified_server(addr, listen_addr).await;
+                launch_unified_server(id, addr, listen_addr).await;
             });
         } else {
             eprintln!(
@@ -645,6 +646,7 @@ impl CentralServer {
 
     fn become_leader(&mut self, ctx: &mut Context<Self>) {
         println!("[Central {}] Me convierto en LÍDER del cluster.", self.id);
+        println!("[Central {}] SUBSERVERS ACTIVOS: {:?}", self.id, self.active_subservers);
         self.is_leader = true;
         self.leader_id = Some(self.id);
         self.waiting_for_ok = false;
@@ -654,7 +656,6 @@ impl CentralServer {
                 println!("[Central {}] Error enviando Coordinator a peer {}", self.id, peer_id);
             }
         }
-        // Notificar a subservidores y admins el nuevo líder
         if let Some(addr) = self.get_my_listen_addr() {
             let info = MsgNewLeader { new_leader_id: self.id as u32, new_leader_addr: addr.to_string() };
             for (sid, tx) in &self.active_subservers {
@@ -666,11 +667,8 @@ impl CentralServer {
                 println!("[Central {}] Notificando nuevo líder a Admin {}", self.id, aid);
             }
         }
-        // Enviar snapshot inicial
         self.broadcast_full_snapshot();
-        // Programar verificación periódica para iniciar elección si líder cae (solo si soy líder?)
         ctx.run_later(std::time::Duration::from_secs(10), |act, ctx| {
-            if act.is_leader { /* podría enviar heartbeats si se define */ }
             act.schedule_leader_check(ctx);
         });
     }
@@ -775,8 +773,22 @@ impl CentralServer {
 impl Handler<ActMsgRegisterSubserver> for CentralServer {
     type Result = ();
     fn handle(&mut self, msg: ActMsgRegisterSubserver, _ctx: &mut Context<Self>) -> Self::Result {
+
+        if !self.is_leader {
+            println!("[Central {}] (Replica) Rechazando subservidor {}, redirigiendo a líder {:?}", self.id, msg.subserver_id, self.leader_id);
+            if let Some(leader_id) = self.leader_id {
+                if let Some(addr) = self.get_listen_addr_by_id(leader_id) {
+                    let _ = msg.tx.try_send(CentralToSubserverMsg::NotLeader {
+                        leader_id: leader_id as u32,
+                        leader_addr: addr.to_string()
+                    });
+                }
+            }
+            return;
+        }
+
         println!(
-            "[Central {}] Subservidor {} conectado y registrado.",
+            "[Central {}] (Líder) Subservidor {} conectado y registrado.",
             self.id, msg.subserver_id
         );
         self.active_subservers.insert(msg.subserver_id, msg.tx);
@@ -800,8 +812,22 @@ impl Handler<ActMsgSubserverDisconnected> for CentralServer {
 impl Handler<ActMsgRegisterAdmin> for CentralServer {
     type Result = ();
     fn handle(&mut self, msg: ActMsgRegisterAdmin, _ctx: &mut Context<Self>) -> Self::Result {
+
+        if !self.is_leader {
+            println!("[Central {}] (Replica) Rechazando admin {}, redirigiendo a líder {:?}", self.id, msg.admin_id, self.leader_id);
+            if let Some(leader_id) = self.leader_id {
+                if let Some(addr) = self.get_listen_addr_by_id(leader_id) {
+                    let _ = msg.tx.try_send(CentralToAdminMsg::NotLeader {
+                        leader_id: leader_id as u32,
+                        leader_addr: addr.to_string()
+                    });
+                }
+            }
+            return;
+        }
+
         println!(
-            "[Central {}] Admin {} conectado y registrado.",
+            "[Central {}] (Líder) Admin {} conectado y registrado.",
             self.id, msg.admin_id
         );
         self.active_admins.insert(msg.admin_id, msg.tx);
@@ -1170,54 +1196,53 @@ impl Handler<ActMsgQueryHasSubserver> for CentralServer {
     }
 }
 
-// hasta aca
 
-async fn launch_unified_server(central_addr: Addr<CentralServer>, listen_addr: SocketAddr) {
+async fn launch_unified_server(id: usize, central_addr: Addr<CentralServer>, listen_addr: SocketAddr) {
     let listener = match TcpListener::bind(listen_addr).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[Central] Error al bindear en {}: {}", listen_addr, e);
+            eprintln!("[Central {id}] Error al bindear en {}: {}", listen_addr, e);
             return;
         }
     };
 
-    println!("[Central] Servidor escuchando en {}", listen_addr);
+    println!("[Central {id}] Servidor escuchando en {}", listen_addr);
 
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                println!("[Central] Nueva conexión entrante desde {}", peer);
+                println!("[Central {id}] Nueva conexión entrante desde {}", peer);
                 let central_clone = central_addr.clone();
                 actix::spawn(async move {
-                    handle_incoming_connection(central_clone, stream).await;
+                    handle_incoming_connection(id, central_clone, stream).await;
                 });
             }
             Err(e) => {
-                eprintln!("[Central] Error al aceptar conexión: {}", e);
+                eprintln!("[Central {id}] Error al aceptar conexión: {}", e);
             }
         }
     }
 }
 
-async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut stream: TcpStream) {
+async fn handle_incoming_connection(id: usize, central_addr: Addr<CentralServer>, mut stream: TcpStream) {
     let len = match stream.read_u32().await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[Central] Error leyendo longitud del handshake: {}", e);
+            eprintln!("[Central {id}] Error leyendo longitud del handshake: {}", e);
             return;
         }
     };
 
     let mut buf = vec![0u8; len as usize];
     if let Err(e) = stream.read_exact(&mut buf).await {
-        eprintln!("[Central] Error leyendo payload handshake: {}", e);
+        eprintln!("[Central {id}] Error leyendo payload handshake: {}", e);
         return;
     }
 
     match bincode::deserialize::<MsgHandshakeCentralServer>(&buf) {
         Ok(handshake) => {
             println!(
-                "[Central] Handshake recibido: client_type={:?} id={}",
+                "[Central {id}] Handshake recibido: client_type={:?} id={}",
                 handshake.client_type, handshake.id
             );
 
@@ -1273,7 +1298,7 @@ async fn handle_incoming_connection(central_addr: Addr<CentralServer>, mut strea
             }
         }
         Err(e) => {
-            eprintln!("[Central] Error deserializando handshake: {}", e);
+            eprintln!("[Central {id}] Error deserializando handshake: {}", e);
         }
     }
 }

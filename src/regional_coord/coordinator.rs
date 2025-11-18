@@ -66,6 +66,7 @@ pub struct RegionalCoordinator {
     waiting_for_ok: bool,
     pending_station_notifications: Vec<StationNotificationRetry>,
     central_override_addr: Option<SocketAddr>,
+    vec_central_addr: Vec<SocketAddr>,
 }
 
 impl RegionalCoordinator {
@@ -102,6 +103,7 @@ impl RegionalCoordinator {
             waiting_for_ok: false,
             pending_station_notifications: Vec::new(),
             central_override_addr: None,
+            vec_central_addr: Vec::new(),
         })
     }
 
@@ -417,18 +419,24 @@ impl Actor for RegionalCoordinator {
                 });
             }
         }
-
-        if let Some(central_addr) = self.get_central_server_addr() {
-            let (tx, rx) = mpsc::channel(100);
-            self.central_conn_tx = Some(tx);
-
-            actix::spawn(launch_central_connector(
-                self.id,
-                ctx.address(),
-                central_addr,
-                rx,
-            ));
+        let mut vec_central_addr = Vec::new();
+        for info in self.map.values() {
+            if info.role == "central_server" {
+                if let Ok(addr) = format!("{}:{}", info.ip, info.port).parse::<SocketAddr>() {
+                    vec_central_addr.push(addr);
+                }
+            }
         }
+        let (tx, rx) = mpsc::channel(100);
+        self.central_conn_tx = Some(tx);
+        self.vec_central_addr = vec_central_addr.clone();
+        actix::spawn(launch_central_connector(
+            self.id,
+            ctx.address(),
+            vec_central_addr,
+            None,
+            rx,
+        ));
         self.schedule_bulk_timeout_check(ctx);
 
         ctx.run_later(Duration::from_secs(5), |act, ctx| {
@@ -611,16 +619,24 @@ async fn run_peer_connection_loop(
 async fn launch_central_connector(
     coord_id: usize,
     cerebro_addr: Addr<RegionalCoordinator>,
-    central_addr: SocketAddr,
-    mut receiver: Receiver<SubserverToCentralMsg>, // <-- Este receiver ahora solo es para mensajes POST-handshake
+    vec_central_addr: Vec<SocketAddr>,
+    mut central_addr: Option<SocketAddr>,
+    mut receiver: Receiver<SubserverToCentralMsg>,
 ) {
+    let mut i = 0;
     loop {
         println!(
-            "[Coord. {} CentralConn]: Intentando conectar a Servidor Central en {}...",
-            coord_id, central_addr
+            "[Coord. {} CentralConn]: Intentando conectar a Servidores Centrales {:?}...",
+            coord_id, vec_central_addr
         );
-
-        match TcpStream::connect(central_addr).await {
+        if i == vec_central_addr.len() {
+            i = 0;
+        }
+        let current_central_addr = match central_addr.take() {
+            Some(addr) => addr,
+            None => vec_central_addr[i],
+        };
+        match TcpStream::connect(current_central_addr).await {
             Ok(stream) => {
                 println!("[Coord. {} CentralConn]: Conectado.", coord_id);
                 let (mut reader, mut writer) = stream.into_split();
@@ -630,7 +646,6 @@ async fn launch_central_connector(
                     id: coord_id as u32,
                 };
 
-                // Serializar y enviar el handshake ANTES del bucle
                 if let Ok(payload) = bincode::serialize(&handshake) {
                     let len = payload.len() as u32;
                     if writer.write_u32(len).await.is_err()
@@ -642,7 +657,7 @@ async fn launch_central_connector(
                             coord_id
                         );
                         tokio::time::sleep(Duration::from_secs(5)).await;
-                        continue; // Reintentar conexión
+                        continue;
                     }
                 } else {
                     println!(
@@ -650,17 +665,15 @@ async fn launch_central_connector(
                         coord_id
                     );
                     tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue; // Reintentar conexión
+                    continue;
                 }
 
-                cerebro_addr.do_send(ActMsgCentralConnected); // Notificar al cerebro
+                cerebro_addr.do_send(ActMsgCentralConnected);
 
-                // Iniciar el bucle para mensajes POST-handshake
                 loop {
                     tokio::select! {
                         Some(msg_to_send) = receiver.recv() => {
                             if let SubserverToCentralMsg::Handshake(_) = msg_to_send {
-                                // Ignorar si el handler de ActMsgCentralConnected lo envía por error
                                 continue;
                             }
                             if !handle_outgoing(coord_id, &mut writer, msg_to_send).await {
@@ -677,14 +690,14 @@ async fn launch_central_connector(
             }
             Err(e) => {
                 println!(
-                    "[Coord. {} CentralConn]: Error al conectar: {}.",
+                    "[Coord. {} CentralConn]: Error al conectar a {current_central_addr:?}: {}.",
                     coord_id, e
                 );
             }
         }
-
+        i+=1;
         cerebro_addr.do_send(ActMsgCentralDisconnected);
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -919,18 +932,32 @@ async fn handle_incoming(
                 );
                 return false;
             }
-            match bincode::deserialize::<CentralToSubserverMsg>(&buf) {
-                Ok(msg_from_central) => {
-                    cerebro_addr.do_send(ActMsgCentralMessage(msg_from_central));
-                }
+
+            let msg_from_central = match bincode::deserialize::<CentralToSubserverMsg>(&buf) {
+                Ok(msg) => msg,
                 Err(e) => {
                     println!(
                         "[Coord. {} CentralConn]: Mensaje desconocido recibido: {}.",
                         coord_id, e
                     );
+                    return true;
+                }
+            };
+
+            cerebro_addr.do_send(ActMsgCentralMessage(msg_from_central.clone()));
+
+            match msg_from_central {
+                CentralToSubserverMsg::NotLeader { .. } | CentralToSubserverMsg::NewLeader { .. } => {
+                    println!(
+                        "[Coord. {} CentralConn]: Recibida orden de redirección. Cerrando esta conexión.",
+                        coord_id
+                    );
+                    false
+                }
+                _ => {
+                    true
                 }
             }
-            true
         }
         Ok(_) => {
             println!(
@@ -1300,8 +1327,9 @@ impl Handler<ActMsgCentralForceReconnect> for RegionalCoordinator {
         self.central_override_addr = Some(msg.0);
         let (tx, rx) = mpsc::channel(100);
         self.central_conn_tx = Some(tx);
-        let coord_id = self.id; let actor_addr = ctx.address(); let addr = msg.0;
-        actix::spawn(launch_central_connector(coord_id, actor_addr, addr, rx));
+        let coord_id = self.id; let actor_addr = ctx.address(); 
+        let addr = msg.0;
+        actix::spawn(launch_central_connector(coord_id, actor_addr, self.vec_central_addr.clone(), Option::from(addr), rx));
     }
 }
 
