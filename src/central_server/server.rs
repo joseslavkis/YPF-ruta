@@ -20,8 +20,7 @@ pub struct CentralServer {
     active_admins: HashMap<u32, Sender<CentralToAdminMsg>>,
     locked_resources: HashMap<LockedResource, u32>,
     lock_wait_queue: HashMap<LockedResource, VecDeque<LockRequest>>,
-    // Cluster (replicas) fields
-    active_peers: HashMap<u32, Sender<CentralPeerWireMsg>>, // otros centrales (multiplex)
+    active_peers: HashMap<u32, Sender<CentralPeerWireMsg>>,
     is_leader: bool,
     leader_id: Option<usize>,
     waiting_for_ok: bool,
@@ -60,7 +59,6 @@ impl Actor for CentralServer {
             }
         }
 
-        // Programar elección inicial si no hay líder tras breve delay
         ctx.run_later(std::time::Duration::from_secs(5), |act, ctx| {
             if act.leader_id.is_none() {
                 act.start_election(ctx);
