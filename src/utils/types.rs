@@ -14,6 +14,7 @@ pub struct PendingBulk {
     pub bulks: HashMap<usize, u64>,
     pub timestamp: Instant,
 }
+pub const COMMAND_TIMEOUT_SECS: u64 = 10;
 pub const BULK_TIMEOUT_SECS: u64 = 10;
 pub const BULK_ACK_TIMEOUT_SECS: u64 = 30;
 pub const BULK_MIN_AMOUNT: u64 = 2000;

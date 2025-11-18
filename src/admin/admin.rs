@@ -9,6 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdminLockState {
@@ -24,6 +25,7 @@ pub struct Administrator {
     lock_state: AdminLockState,
     pending_cli_response: Option<oneshot::Sender<()>>,
     pending_command: Option<AdminToCentralMsg>,
+    command_sent_at: Option<Instant>,
     central_connections: HashMap<usize, Sender<AdminToCentralMsg>>,
     current_leader_id: Option<usize>,
 }
@@ -37,15 +39,21 @@ impl Administrator {
             lock_state: AdminLockState::Idle,
             pending_cli_response: None,
             pending_command: None,
+            command_sent_at: None,
             central_connections: HashMap::new(),
             current_leader_id: None,
         }
     }
 
-    fn send_to_leader(&mut self, msg: AdminToCentralMsg) -> bool {
+    fn send_to_leader(&mut self, msg: AdminToCentralMsg, ctx: &mut Context<Self>) -> bool {
         if let Some(leader_id) = self.current_leader_id {
             if let Some(tx) = self.central_connections.get(&leader_id) {
-                if tx.try_send(msg).is_ok() {
+                if tx.try_send(msg.clone()).is_ok() {
+                    self.pending_command = Some(msg);
+                    self.command_sent_at = Some(Instant::now());
+
+                    self.schedule_command_timeout(ctx);
+
                     return true;
                 }
                 println!("[Admin {}] Canal lleno hacia líder {}.", self.id, leader_id);
@@ -58,7 +66,13 @@ impl Administrator {
         false
     }
 
-    fn handle_cli_command(&mut self, command: String) -> bool {
+    fn schedule_command_timeout(&self, ctx: &mut Context<Self>) {
+        ctx.run_later(Duration::from_secs(COMMAND_TIMEOUT_SECS), |_act, ctx| {
+            ctx.address().do_send(ActMsgAdminCommandTimeout);
+        });
+    }
+
+    fn handle_cli_command(&mut self, command: String, ctx: &mut Context<Self>) -> bool {
         let parts: Vec<&str> = command.split_whitespace().collect();
         if parts.is_empty() {
             return true;
@@ -157,7 +171,7 @@ impl Administrator {
         }
 
         if let Some(msg) = msg_to_send {
-            if self.send_to_leader(msg.clone()) {
+            if self.send_to_leader(msg.clone(), ctx) {
                 self.pending_command = Some(msg.clone());
                 match msg {
                     AdminToCentralMsg::ReleaseLock(_) => {
@@ -230,6 +244,30 @@ impl Actor for Administrator {
     }
 }
 
+impl Handler<ActMsgAdminCommandTimeout> for Administrator {
+    type Result = ();
+    fn handle(&mut self, _msg: ActMsgAdminCommandTimeout, ctx: &mut Context<Self>) -> Self::Result {
+        let now = Instant::now();
+        let timeout_duration = Duration::from_secs(COMMAND_TIMEOUT_SECS);
+
+        if let (Some(cmd), Some(sent_at)) = (&self.pending_command, self.command_sent_at) {
+
+            if now.duration_since(sent_at) >= timeout_duration {
+
+                if !self.send_to_leader(cmd.clone(), ctx) {
+                    println!("[Admin {}] Falla al reenviar comando. Reintentando en {}s.", self.id, COMMAND_TIMEOUT_SECS);
+                    self.schedule_command_timeout(ctx);
+                }
+            } else {
+                let remaining = timeout_duration.checked_sub(now.duration_since(sent_at)).unwrap_or_default();
+                ctx.run_later(remaining, |_act, ctx| {
+                    ctx.address().do_send(ActMsgAdminCommandTimeout);
+                });
+            }
+        }
+    }
+}
+
 impl Handler<ActMsgAdminCentralDisconnected> for Administrator {
     type Result = ();
     fn handle(&mut self, msg: ActMsgAdminCentralDisconnected, _ctx: &mut Context<Self>) {
@@ -241,13 +279,13 @@ impl Handler<ActMsgAdminCentralDisconnected> for Administrator {
 
 impl Handler<ActMsgCliCommand> for Administrator {
     type Result = ();
-    fn handle(&mut self, msg: ActMsgCliCommand, _ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(&mut self, msg: ActMsgCliCommand, ctx: &mut Context<Self>) -> Self::Result {
         if let Some(tx) = self.pending_cli_response.take() {
             let _ = tx.send(());
         }
         self.pending_cli_response = Some(msg.sender);
 
-        let respond_now = self.handle_cli_command(msg.command);
+        let respond_now = self.handle_cli_command(msg.command, ctx);
 
         if respond_now {
             if let Some(tx) = self.pending_cli_response.take() {
@@ -269,7 +307,7 @@ impl Handler<ActMsgAdminResponse> for Administrator {
                 self.ensure_connection_to_leader(lid, Option::from(addr), ctx);
 
                 if let Some(cmd) = &self.pending_command {
-                    self.send_to_leader(cmd.clone());
+                    self.send_to_leader(cmd.clone(), ctx);
                 }
                 return;
             }
@@ -282,6 +320,7 @@ impl Handler<ActMsgAdminResponse> for Administrator {
             }
             _ => {
                 self.pending_command = None;
+                self.command_sent_at = None;
             }
         }
 

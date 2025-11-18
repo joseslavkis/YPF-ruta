@@ -56,6 +56,10 @@ pub struct MsgNewLeader {
     pub new_leader_addr: String,
 }
 
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgAdminCommandTimeout;
+
 //Enviado por el Vehículo (TCP) a la Estación (Listener)
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Vehículo -> Estación (TCP): Solicitud de carga de combustible.
