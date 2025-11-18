@@ -401,6 +401,12 @@ pub struct ActMsgCentralDisconnected {
 
 #[derive(Message)]
 #[rtype(result = "()")]
+pub struct ActMsgAdminCentralDisconnected {
+    pub central_id: usize,
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
 /// SubserverConnection -> RegionalCoordinator: Mensaje del central ya deserializado.
 pub struct ActMsgCentralMessage(pub CentralToSubserverMsg);
 

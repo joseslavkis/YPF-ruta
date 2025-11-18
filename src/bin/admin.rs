@@ -2,7 +2,6 @@ use actix::prelude::*;
 use std::collections::HashMap;
 use std::env;
 use std::io::Write;
-use std::net::SocketAddr;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -20,49 +19,30 @@ async fn main() {
     );
 
     let config_map = extract_config_map();
+    println!("[Admin {}]: Iniciando sistema...", admin_id);
 
-    let central_addr = match find_central_server_addr(&config_map) {
-        Some(addr) => addr,
-        None => {
-            eprintln!(
-                "[Admin {}] Error: No se encontró 'central_server' en mapa.json",
-                admin_id
-            );
-            std::process::exit(1);
-        }
-    };
-
-    println!(
-        "[Admin {}]: Conectando al Servidor Central en {}",
-        admin_id, central_addr
-    );
-
-    let admin_actor = Administrator::new(admin_id, central_addr, company_id as usize).start();
+    let admin_actor = Administrator::new(admin_id, config_map, company_id as usize).start();
 
     println!(
         "[Admin {}]: Actor Cerebro (Administrator) iniciado.",
         admin_id
     );
+
     println!(
         r#"
 --- Comandos disponibles ---
-  create_company <company_id> <global_limit>  - Crea una nueva compañía
-  create_card <card_id> <company_id> <limit>  - Crea una nueva tarjeta para una compañía
-
-  see                                   - Muestra datos de la compañía (ID {})
-
-  lock_card <card_id>                   - Bloquea una tarjeta para edición
-  set_card <card_id> <new_limit>        - (Requiere lock) Establece límite de tarjeta
-  release_card <card_id>                - Libera el lock de una tarjeta
-
-  lock_company <company_id>             - Bloquea una compañía para edición
-  set_company <company_id> <new_limit>  - (Requiere lock) Establece límite global
-  release_company <company_id>          - Libera el lock de una compañía
-
-  exit                                  - Cierra esta terminal
+  create_company <company_id> <global_limit>
+  create_card <card_id> <company_id> <limit>
+  see
+  lock_card <card_id>
+  set_card <card_id> <new_limit>
+  release_card <card_id>
+  lock_company <company_id>
+  set_company <company_id> <new_limit>
+  release_company <company_id>
+  exit
 --------------------------------
-"#,
-        company_id
+"#
     );
 
     let actor_addr_clone = admin_actor.clone();
@@ -125,16 +105,6 @@ async fn read_stdin_loop(admin_addr: Addr<Administrator>) {
             }
         }
     }
-}
-
-fn find_central_server_addr(map: &HashMap<usize, ProcesoInfo>) -> Option<SocketAddr> {
-    map.values()
-        .find(|info| info.role == "central_server")
-        .and_then(|info| {
-            format!("{}:{}", info.ip, info.port)
-                .parse::<SocketAddr>()
-                .ok()
-        })
 }
 
 pub fn extract_ids() -> (u32, u32) {
