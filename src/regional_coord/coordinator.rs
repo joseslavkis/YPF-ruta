@@ -178,6 +178,11 @@ impl RegionalCoordinator {
         if !force && total < BULK_MIN_AMOUNT {
             return;
         }
+        for (card_id, amount) in &self.unreported_spent {
+            if let Some(cache) = self.card_cache.get_mut(card_id) {
+                cache.last_known_global_spent += amount;
+            }
+        }
         println!("[Coord {}]: Enviando bulk de gastos al Servidor Central {:?}... con unreported spent {:?}", 
                  self.id, self.current_leader_id, self.unreported_spent);
         let bulk_msg = SubserverToCentralMsg::ReportBulk(MsgReportBulk {
@@ -831,6 +836,8 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
     type Result = ();
     fn handle(&mut self, msg: ActMsgStationPaymentRequest, _ctx: &mut Context<Self>) -> Self::Result {
         let req = msg.request;
+        println!("[Coord. {}] Pago recibido de Estación {}: tarjeta {}, monto {}", self.id, msg.station_id, req.card_id, req.amount_price);
+        println!("[Coord. {}] Cache actual: {:?}", self.id, self.card_cache);
         if let Some(card_cache) = self.card_cache.get_mut(&req.card_id) {
             let unreported = self.unreported_spent.get(&req.card_id).unwrap_or(&0);
             let estimated = card_cache.last_known_global_spent + unreported + req.amount_price;

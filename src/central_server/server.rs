@@ -644,31 +644,46 @@ impl CentralServer {
 
     fn become_leader(&mut self, ctx: &mut Context<Self>) {
         println!("[Central {}] Me convierto en LÍDER del cluster.", self.id);
-        println!("[Central {}] SUBSERVERS ACTIVOS: {:?}", self.id, self.active_subservers);
         self.is_leader = true;
         self.leader_id = Some(self.id);
         self.waiting_for_ok = false;
+
+        // Notificar coordinator
         let coordinator_msg = PeerToPeerMsg::Coordinator(self.id as u32);
         for (peer_id, tx) in &self.active_peers {
-            if tx.try_send(CentralPeerWireMsg::Peer(coordinator_msg.clone())).is_err() {
-                println!("[Central {}] Error enviando Coordinator a peer {}", self.id, peer_id);
-            }
+            let _ = tx.try_send(CentralPeerWireMsg::Peer(coordinator_msg.clone()));
         }
+
+        // Notificar clientes
         if let Some(addr) = self.get_my_listen_addr() {
             let info = MsgNewLeader { new_leader_id: self.id as u32, new_leader_addr: addr.to_string() };
             for (sid, tx) in &self.active_subservers {
                 let _ = tx.try_send(CentralToSubserverMsg::NewLeader(info.clone()));
-                println!("[Central {}] Notificando nuevo líder a Subservidor {}", self.id, sid);
             }
             for (aid, tx) in &self.active_admins {
                 let _ = tx.try_send(CentralToAdminMsg::LeaderChanged(info.clone()));
-                println!("[Central {}] Notificando nuevo líder a Admin {}", self.id, aid);
             }
         }
-        self.broadcast_full_snapshot();
+
+        // CLAVE: Solo hacer snapshot si ya tengo datos reales
+        if self.state_version > 0 || !self.all_companies.is_empty() || !self.all_cards.is_empty() {
+            println!("[Central {}] Tengo estado válido (v{}), enviando snapshot a followers...", self.id, self.state_version);
+            self.broadcast_full_snapshot();
+        } else {
+            println!("[Central {}] Soy líder pero NO tengo estado → solicitando snapshot a followers...", self.id);
+            self.request_snapshot_from_peers();
+        }
+
         ctx.run_later(std::time::Duration::from_secs(10), |act, ctx| {
             act.schedule_leader_check(ctx);
         });
+    }
+
+    fn request_snapshot_from_peers(&self) {
+        let req = CentralPeerWireMsg::Repl(CentralReplicationMsg::RequestFullSnapshot { server_id: self.id as u64 });
+        for (peer_id, tx) in &self.active_peers {
+            let _ = tx.try_send(req.clone());
+        }
     }
 
     fn schedule_leader_check(&self, ctx: &mut Context<Self>) {
@@ -763,6 +778,33 @@ impl CentralServer {
             CentralReplicationMsg::GrantLock { version, resource, owner_admin } => {
                 if version > self.state_version { self.state_version = version; }
                 self.locked_resources.insert(resource, owner_admin);
+            }
+            CentralReplicationMsg::RequestFullSnapshot { server_id } => {
+                // Cualquier nodo con estado puede responder
+                println!("[Central {}] Recibida petición de snapshot de peer {}", self.id, server_id);
+
+                // Solo respondemos si tenemos un estado razonablemente actualizado
+                // (puedes ser más estricto: solo si state_version > 0)
+                if self.state_version > 0 && !self.all_companies.is_empty() {
+                    let snapshot = CentralPeerWireMsg::Repl(
+                        CentralReplicationMsg::FullSnapshot {
+                            version: self.state_version,
+                            companies: self.all_companies.clone(),
+                            cards: self.all_cards.clone(),
+                            locked: self.locked_resources.clone(),
+                        }
+                    );
+
+                    // Enviar DIRECTAMENTE al peer que lo pidió
+                    if let Some(tx) = self.active_peers.get(&(server_id as u32)) {
+                        let _ = tx.try_send(snapshot);
+                        println!("[Central {}] Snapshot v{} enviado directamente a peer {}", self.id, self.state_version, server_id);
+                    } else {
+                        println!("[Central {}] No tengo canal al peer {} que pidió snapshot", self.id, server_id);
+                    }
+                } else {
+                    println!("[Central {}] No tengo estado para enviar snapshot (v{})", self.id, self.state_version);
+                }
             }
         }
     }

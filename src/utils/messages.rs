@@ -373,6 +373,7 @@ pub enum CentralReplicationMsg {
     ApplyBulkSpend { version: u64, bulks: HashMap<usize, u64> },
     ReleaseLock { version: u64, resource: LockedResource },
     GrantLock { version: u64, resource: LockedResource, owner_admin: u32 },
+    RequestFullSnapshot { server_id: u64},
 }
 
 #[derive(Message)]
