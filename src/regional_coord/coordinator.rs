@@ -1027,7 +1027,7 @@ impl Handler<ActMsgStationDisconnected> for RegionalCoordinator {
 impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
     type Result = ();
 
-    /// Gestiona la desconexión de un par subservidor y reinicia tareas de conexión si corresponde.
+    /// Gestiona la desconexión de un par subservidor.
     fn handle(&mut self, msg: ActMsgPeerDisconnected, ctx: &mut Context<Self>) {
         println!(
             "[Coord. {}] (Cerebro): Par subservidor desconectado con ID {}",
@@ -1035,28 +1035,7 @@ impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
         );
         self.active_peers.remove(&msg.peer_id);
 
-        let my_id = self.id;
         let peer_id_usize = msg.peer_id as usize;
-
-        if peer_id_usize < my_id {
-            if let Some(peer_info) = self.map.get(&peer_id_usize) {
-                if peer_info.role == "subservidor" {
-                    println!(
-                        "[Coord. {}] Relanzando tarea de conexión P2P para peer {}",
-                        my_id, msg.peer_id
-                    );
-
-                    let peer_info_clone = peer_info.clone();
-                    let cerebro_clone = ctx.address();
-
-                    actix::spawn(async move {
-                        launch_peer_connector(my_id, cerebro_clone, peer_info_clone).await;
-                    });
-                }
-            } else {
-                eprintln!("[Coord. {}] Peer {} desconectado, pero no se encontró en el mapa para reconectar.", my_id, msg.peer_id);
-            }
-        }
 
         if Some(peer_id_usize) == self.leader_id {
             println!(
@@ -1067,7 +1046,6 @@ impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
         }
     }
 }
-
 impl Handler<ActMsgPeerMessage> for RegionalCoordinator {
     type Result = ();
 
