@@ -395,8 +395,9 @@ pub struct ActMsgCentralConnected;
 
 #[derive(Message)]
 #[rtype(result = "()")]
-/// Señal: conexión perdida con servidor central.
-pub struct ActMsgCentralDisconnected;
+pub struct ActMsgCentralDisconnected {
+    pub central_id: usize,
+}
 
 #[derive(Message)]
 #[rtype(result = "()")]

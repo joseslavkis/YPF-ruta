@@ -1,3 +1,4 @@
+use std::cmp::min;
 use crate::config::ProcesoInfo;
 pub use crate::utils::messages::{ActMsgAddRetries, ActMsgBulkTimeout, ActMsgCentralConnected, ActMsgCentralDisconnected, ActMsgCentralForceReconnect, ActMsgCentralMessage, ActMsgElectionTimeout, ActMsgPeerDisconnected, ActMsgPeerMessage, ActMsgRegisterFailedNotifications, ActMsgRegisterPeer, ActMsgRegisterStation, ActMsgRetryNotifyStations, ActMsgSendToCentral, ActMsgSendToPeer, ActMsgSendToStation, ActMsgStationDisconnected, ActMsgStationOfflineSale, ActMsgStationPaymentRequest, CentralToSubserverMsg, MsgBalanceCheckQuery, MsgHandshakeCentralServer, MsgHandshakeStation, MsgHandshakeSubserver, MsgNewLeader, MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, StationListenerClientType, StationToSubserverMsg, SubserverToCentralMsg, SubserverToStationMsg};
 use crate::utils::types::{CentralServerClientType, FullCardData, SubserverClientType};
@@ -65,8 +66,8 @@ pub struct RegionalCoordinator {
     central_conn_tx: Option<Sender<SubserverToCentralMsg>>,
     waiting_for_ok: bool,
     pending_station_notifications: Vec<StationNotificationRetry>,
-    central_override_addr: Option<SocketAddr>,
-    vec_central_addr: Vec<SocketAddr>,
+    central_connections: HashMap<usize, Sender<SubserverToCentralMsg>>,
+    current_leader_id: Option<usize>,
 }
 
 impl RegionalCoordinator {
@@ -102,8 +103,8 @@ impl RegionalCoordinator {
             central_conn_tx: None,
             waiting_for_ok: false,
             pending_station_notifications: Vec::new(),
-            central_override_addr: None,
-            vec_central_addr: Vec::new(),
+            central_connections: HashMap::new(),
+            current_leader_id: None,
         })
     }
 
@@ -117,12 +118,44 @@ impl RegionalCoordinator {
         })
     }
 
-    /// Obtiene la dirección del Servidor Central desde el mapa de procesos.
-    fn get_central_server_addr(&self) -> Option<SocketAddr> {
-        if let Some(addr) = self.central_override_addr { return Some(addr); }
-        self.map.values().find(|info| info.role == "central_server")
-            .and_then(|info| format!("{}:{}", info.ip, info.port).parse::<SocketAddr>().ok())
+    fn ensure_connection_to_leader(&mut self, leader_id: usize, addr: Option<SocketAddr>, ctx: &mut Context<Self>) {
+        if self.central_connections.contains_key(&leader_id) {
+            return;
+        }
+
+        let Some(addr) = addr else {
+            println!("[Coord {}] No tengo dirección para el nuevo líder {}", self.id, leader_id);
+            return;
+        };
+
+        println!("[Coord {}] Lanzando conexión dedicada al nuevo líder Central {} en {}", self.id, leader_id, addr);
+
+        let (tx, rx) = mpsc::channel(100);
+        self.central_connections.insert(leader_id, tx);
+
+        actix::spawn(launch_dedicated_central_connector(
+            self.id,
+            leader_id,
+            addr,
+            ctx.address(),
+            rx,
+        ));
     }
+    fn send_to_leader(&mut self, msg: SubserverToCentralMsg) {
+        if let Some(leader_id) = self.current_leader_id {
+            if let Some(tx) = self.central_connections.get(&leader_id) {
+                if tx.try_send(msg).is_ok() {
+                    return;
+                }
+                println!("[Coord {}] Canal lleno hacia líder {}", self.id, leader_id);
+            } else {
+                println!("[Coord {}] No tengo conexión activa al líder actual {}", self.id, leader_id);
+            }
+        } else {
+            println!("[Coord {}] No sé quién es el líder → mensaje descartado", self.id);
+        }
+    }
+
 
     /// Programa verificaciones periódicas para el envío de reportes en lote (bulk).
     fn schedule_bulk_timeout_check(&self, ctx: &mut Context<Self>) {
@@ -148,30 +181,12 @@ impl RegionalCoordinator {
             return;
         }
 
-        let bulk_msg = MsgReportBulk {
+        let bulk_msg = SubserverToCentralMsg::ReportBulk(MsgReportBulk {
             subserver_id: self.id,
             bulks: self.unreported_spent.clone(),
-        };
-
-        if let Some(central_tx) = &self.central_conn_tx {
-            if central_tx
-                .try_send(SubserverToCentralMsg::ReportBulk(bulk_msg))
-                .is_ok()
-            {
-                println!("[Coord. {}] Enviado MsgReportBulk al Central", self.id);
-                self.unreported_spent.clear();
-            } else {
-                println!(
-                    "[Coord. {}] Canal de CentralConn lleno → bulk retenido",
-                    self.id
-                );
-            }
-        } else {
-            println!(
-                "[Coord. {}] Sin conexión al Central → bulk retenido",
-                self.id
-            );
-        }
+        });
+        self.send_to_leader(bulk_msg);
+        self.unreported_spent.clear();
     }
 
     /// Función que inicia una elección Bully
@@ -232,20 +247,12 @@ impl RegionalCoordinator {
         self.waiting_for_ok = false;
         self.notify_stations_new_leader(ctx);
         println!("[Coord. {}] Notificando al Servidor Central...", self.id);
-        if let Some(central_tx) = &self.central_conn_tx {
-            let central_msg = SubserverToCentralMsg::Coordinator(MsgCoordinator {
-                leader_id: self.id as u32,
-            });
-            if central_tx.try_send(central_msg).is_err() {
-                println!(
-                    "[Coord. {}] Error notificando al Central (canal lleno).",
-                    self.id
-                );
-            }
-        }
+        let central_msg = SubserverToCentralMsg::Coordinator(MsgCoordinator {
+            leader_id: self.id as u32,
+        });
+        self.send_to_leader(central_msg);
     }
 
-    /// Notifica a todas las estaciones del mapa que este coordinador es el nuevo líder
     fn notify_stations_new_leader(&mut self, ctx: &mut Context<Self>) {
         let my_addr_str = if let Some(my_info) = self.map.get(&self.id) {
             format!("{}:{}", my_info.ip, my_info.port)
@@ -262,7 +269,6 @@ impl RegionalCoordinator {
             new_leader_addr: my_addr_str.clone(),
         };
 
-        // Buscar todas las estaciones en el mapa e intentar notificarlas activamente
         let stations_in_map: Vec<(usize, SocketAddr)> = self
             .map
             .iter()
@@ -289,7 +295,6 @@ impl RegionalCoordinator {
             stations_in_map.len()
         );
 
-        // Lanzar tarea asíncrona para notificar a todas las estaciones del mapa
         let coord_id = self.id;
         let msg = new_leader_msg.clone();
         let self_addr = ctx.address();
@@ -309,7 +314,6 @@ impl RegionalCoordinator {
                 }
             }
 
-            // Si hay estaciones que fallaron, registrarlas para reintento
             if !failed_stations.is_empty() {
                 self_addr.do_send(ActMsgRegisterFailedNotifications { failed_stations });
             }
@@ -334,7 +338,6 @@ async fn notify_station_new_leader(
         coord_id, station_id, station_addr
     );
 
-    // Enviar handshake como subservidor
     let handshake = MsgHandshakeStation {
         client_type: StationListenerClientType::Coordinator(coord_id as u32),
     };
@@ -352,7 +355,6 @@ async fn notify_station_new_leader(
         .await
         .map_err(|e| format!("Error al enviar handshake: {}", e))?;
 
-    // Enviar mensaje NewLeader
     let new_leader_wrapped = SubserverToStationMsg::NewLeader(msg);
     let payload = bincode::serialize(&new_leader_wrapped)
         .map_err(|e| format!("Error al serializar mensaje: {}", e))?;
@@ -372,7 +374,6 @@ async fn notify_station_new_leader(
         coord_id, station_id
     );
 
-    // Cerrar conexión (la estación se reconectará)
     drop(stream);
 
     Ok(())
@@ -381,9 +382,9 @@ async fn notify_station_new_leader(
 impl Actor for RegionalCoordinator {
     type Context = Context<Self>;
 
-    /// Inicializa el servidor unificado, conectores P2P y al Servidor Central, y programa chequeos periódicos.
     fn started(&mut self, ctx: &mut Self::Context) {
         println!("[Coordinador Regional {}] (Cerebro): Iniciado.", self.id);
+
         let listen_addr = match self.get_my_listen_addr() {
             Some(addr) => addr,
             None => {
@@ -419,24 +420,37 @@ impl Actor for RegionalCoordinator {
                 });
             }
         }
-        let mut vec_central_addr = Vec::new();
-        for info in self.map.values() {
+
+        let cerebro_addr = ctx.address();
+
+        for (srv_id, info) in &self.map {
             if info.role == "central_server" {
-                if let Ok(addr) = format!("{}:{}", info.ip, info.port).parse::<SocketAddr>() {
-                    vec_central_addr.push(addr);
-                }
+                let target_addr: SocketAddr = format!("{}:{}", info.ip, info.port)
+                    .parse()
+                    .expect("Dirección inválida para central server");
+
+                let target_id = *srv_id;
+                let my_id = self.id;
+
+                let (tx, rx) = mpsc::channel(100);
+
+                self.central_connections.insert(target_id, tx);
+
+                println!(
+                    "[Coord. {}] Lanzando conector dedicado a Central {} ({})",
+                    my_id, target_id, target_addr
+                );
+
+                actix::spawn(launch_dedicated_central_connector(
+                    my_id,
+                    target_id,
+                    target_addr,
+                    cerebro_addr.clone(),
+                    rx,
+                ));
             }
         }
-        let (tx, rx) = mpsc::channel(100);
-        self.central_conn_tx = Some(tx);
-        self.vec_central_addr = vec_central_addr.clone();
-        actix::spawn(launch_central_connector(
-            self.id,
-            ctx.address(),
-            vec_central_addr,
-            None,
-            rx,
-        ));
+
         self.schedule_bulk_timeout_check(ctx);
 
         ctx.run_later(Duration::from_secs(5), |act, ctx| {
@@ -444,6 +458,77 @@ impl Actor for RegionalCoordinator {
                 act.start_election(ctx);
             }
         });
+    }
+}
+
+async fn launch_dedicated_central_connector(
+    coord_id: usize,
+    central_id: usize,
+    central_addr: SocketAddr,
+    cerebro_addr: Addr<RegionalCoordinator>,
+    mut receiver: Receiver<SubserverToCentralMsg>,
+) {
+    let mut retry_delay = 1;
+    const MAX_DELAY: u64 = 60;
+
+    loop {
+        println!("[Coord. {}] Conectando a Central {} en {}...", coord_id, central_id, central_addr);
+
+        match TcpStream::connect(central_addr).await {
+            Ok(stream) => {
+                println!("[Coord. {}] Conectado a Central {}", coord_id, central_id);
+                retry_delay = 1;
+
+                let (mut reader, mut writer) = stream.into_split();
+
+                let handshake = MsgHandshakeCentralServer {
+                    client_type: CentralServerClientType::RegionalCoordinator,
+                    id: coord_id as u32,
+                };
+
+                if let Ok(payload) = bincode::serialize(&handshake) {
+                    let len = payload.len() as u32;
+                    if writer.write_u32(len).await.is_err()
+                        || writer.write_all(&payload).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        println!("[Coord. {}] Error enviando handshake a Central {}", coord_id, central_id);
+                        tokio::time::sleep(Duration::from_secs(retry_delay)).await;
+                        retry_delay = min(retry_delay * 2, MAX_DELAY);
+                        continue;
+                    }
+                }
+
+                cerebro_addr.do_send(ActMsgCentralConnected);
+
+                loop {
+                    tokio::select! {
+                        Some(msg) = receiver.recv() => {
+                            if !handle_outgoing(coord_id, &mut writer, msg).await {
+                                break;
+                            }
+                        }
+                        should_close = handle_incoming(coord_id, &mut reader, &cerebro_addr) => {
+                            if !should_close {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                println!("[Coord. {}] Error conectando a Central {}: {}. Reintentando en {} segundos...",
+                         coord_id, central_id, e, retry_delay);
+            }
+        }
+
+        cerebro_addr.do_send(ActMsgCentralDisconnected { central_id });
+
+        println!("[Coord. {}] Esperando {} segundos antes de reconectar a Central {}...",
+                 coord_id, retry_delay, central_id);
+        tokio::time::sleep(Duration::from_secs(retry_delay)).await;
+
+        retry_delay = min(retry_delay * 2, MAX_DELAY);
     }
 }
 
@@ -615,91 +700,6 @@ async fn run_peer_connection_loop(
     println!("[PeerLoop {} -> {}] Detenido.", my_id, peer_id);
 }
 
-/// Conector al Servidor Central: envía handshake, reenvía mensajes y procesa respuestas.
-async fn launch_central_connector(
-    coord_id: usize,
-    cerebro_addr: Addr<RegionalCoordinator>,
-    vec_central_addr: Vec<SocketAddr>,
-    mut central_addr: Option<SocketAddr>,
-    mut receiver: Receiver<SubserverToCentralMsg>,
-) {
-    let mut i = 0;
-    loop {
-        println!(
-            "[Coord. {} CentralConn]: Intentando conectar a Servidores Centrales {:?}...",
-            coord_id, vec_central_addr
-        );
-        if i == vec_central_addr.len() {
-            i = 0;
-        }
-        let current_central_addr = match central_addr.take() {
-            Some(addr) => addr,
-            None => vec_central_addr[i],
-        };
-        match TcpStream::connect(current_central_addr).await {
-            Ok(stream) => {
-                println!("[Coord. {} CentralConn]: Conectado.", coord_id);
-                let (mut reader, mut writer) = stream.into_split();
-
-                let handshake = MsgHandshakeCentralServer {
-                    client_type: CentralServerClientType::RegionalCoordinator,
-                    id: coord_id as u32,
-                };
-
-                if let Ok(payload) = bincode::serialize(&handshake) {
-                    let len = payload.len() as u32;
-                    if writer.write_u32(len).await.is_err()
-                        || writer.write_all(&payload).await.is_err()
-                        || writer.flush().await.is_err()
-                    {
-                        println!(
-                            "[Coord. {} CentralConn]: Error al enviar Handshake.",
-                            coord_id
-                        );
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                        continue;
-                    }
-                } else {
-                    println!(
-                        "[Coord. {} CentralConn]: Error al serializar Handshake.",
-                        coord_id
-                    );
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-
-                cerebro_addr.do_send(ActMsgCentralConnected);
-
-                loop {
-                    tokio::select! {
-                        Some(msg_to_send) = receiver.recv() => {
-                            if let SubserverToCentralMsg::Handshake(_) = msg_to_send {
-                                continue;
-                            }
-                            if !handle_outgoing(coord_id, &mut writer, msg_to_send).await {
-                                break;
-                            }
-                        }
-                        res = async { handle_incoming(coord_id, &mut reader, &cerebro_addr).await } => {
-                            if !res {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                println!(
-                    "[Coord. {} CentralConn]: Error al conectar a {current_central_addr:?}: {}.",
-                    coord_id, e
-                );
-            }
-        }
-        i+=1;
-        cerebro_addr.do_send(ActMsgCentralDisconnected);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
 
 /// Servidor unificado: acepta conexiones de estaciones y pares, delegando su manejo.
 async fn launch_unified_server(
@@ -952,7 +952,7 @@ async fn handle_incoming(
                         "[Coord. {} CentralConn]: Recibida orden de redirección. Cerrando esta conexión.",
                         coord_id
                     );
-                    false
+                    true
                 }
                 _ => {
                     true
@@ -1200,8 +1200,8 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
         }
 
         println!(
-            "[Coord. {}] (Cerebro): Zona de Riesgo/Caché vacía. Consultando al Central...",
-            self.id
+            "[Coord. {}] (Cerebro): Zona de Riesgo/Caché vacía. Consultando al Central {:?}...",
+            self.id, Some(self.current_leader_id)
         );
 
         self.pending_risk_checks
@@ -1215,11 +1215,7 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
             amount_price: req.amount_price,
         };
 
-        if let Some(central_tx) = &self.central_conn_tx {
-            central_tx
-                .try_send(SubserverToCentralMsg::BalanceCheckQuery(query))
-                .ok();
-        }
+        self.send_to_leader(SubserverToCentralMsg::BalanceCheckQuery(query));
     }
 }
 
@@ -1227,7 +1223,7 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
     type Result = ();
 
     /// Maneja mensajes provenientes del Central: actualizaciones de caché y respuestas de balance.
-    fn handle(&mut self, msg: ActMsgCentralMessage, _ctx: &mut Context<Self>) {
+    fn handle(&mut self, msg: ActMsgCentralMessage, ctx: &mut Context<Self>) {
         match msg.0 {
             CentralToSubserverMsg::BalanceCheckResponse(resp) => {
                 println!(
@@ -1268,22 +1264,21 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                 self.card_cache.insert(update.card_id, update.data);
             }
             CentralToSubserverMsg::NotLeader { leader_id, leader_addr } => {
-                println!(
-                    "[Coord. {}] (Cerebro): Redirigido: líder {} en {}.",
-                    self.id, leader_id, leader_addr
-                );
-                if let Ok(new_addr) = leader_addr.parse::<SocketAddr>() {
-                    _ctx.address().do_send(ActMsgCentralForceReconnect(new_addr));
-                }
+                let new_leader = leader_id as usize;
+                println!("[Coord {}] ← NotLeader: nuevo líder es Central {} ({})", self.id, leader_id, leader_addr);
+                self.current_leader_id = Some(new_leader);
+
+                // ¡¡AQUÍ ESTÁ LA CLAVE!!
+                self.ensure_connection_to_leader(new_leader, leader_addr.parse().ok(), ctx);
             }
+
             CentralToSubserverMsg::NewLeader(info) => {
-                println!(
-                    "[Coord. {}] (Cerebro): Nuevo líder {} en {} (broadcast).",
-                    self.id, info.new_leader_id, info.new_leader_addr
-                );
-                if let Ok(new_addr) = info.new_leader_addr.parse::<SocketAddr>() {
-                    _ctx.address().do_send(ActMsgCentralForceReconnect(new_addr));
-                }
+                let new_leader = info.new_leader_id as usize;
+                println!("[Coord {}] ← NewLeader broadcast: líder es Central {} ({})", self.id, info.new_leader_id, info.new_leader_addr);
+                self.current_leader_id = Some(new_leader);
+
+                // ¡¡Y AQUÍ TAMBIÉN!!
+                self.ensure_connection_to_leader(new_leader, info.new_leader_addr.parse().ok(), ctx);
             }
             CentralToSubserverMsg::GlobalCacheBulkUpdate(bulk_update) => {
                 println!(
@@ -1298,18 +1293,7 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
 }
 
 
-impl Handler<ActMsgCentralForceReconnect> for RegionalCoordinator {
-    type Result = (); fn handle(&mut self, msg: ActMsgCentralForceReconnect, ctx: &mut Context<Self>) -> Self::Result {
-        if self.central_override_addr == Some(msg.0) { return; }
-        println!("[Coord. {}] Forzando reconexión al Servidor Central líder en {}", self.id, msg.0);
-        self.central_override_addr = Some(msg.0);
-        let (tx, rx) = mpsc::channel(100);
-        self.central_conn_tx = Some(tx);
-        let coord_id = self.id; let actor_addr = ctx.address(); 
-        let addr = msg.0;
-        actix::spawn(launch_central_connector(coord_id, actor_addr, self.vec_central_addr.clone(), Option::from(addr), rx));
-    }
-}
+
 
 impl Handler<ActMsgStationOfflineSale> for RegionalCoordinator {
     type Result = ();
@@ -1568,13 +1552,20 @@ impl Handler<ActMsgCentralConnected> for RegionalCoordinator {
 impl Handler<ActMsgCentralDisconnected> for RegionalCoordinator {
     type Result = ();
 
-    /// Notifica desconexión del Servidor Central y limpia el canal de salida.
-    fn handle(&mut self, _msg: ActMsgCentralDisconnected, _ctx: &mut Context<Self>) {
-        println!("[Coord. {}] (Cerebro): Desconectado del Servidor Central. Tarea de reconexión está activa.", self.id);
-        self.central_conn_tx = None;
+    fn handle(&mut self, msg: ActMsgCentralDisconnected, _ctx: &mut Context<Self>) {
+        println!("[Coord. {}] (Cerebro): Aviso de desconexión del Central {}.", self.id, msg.central_id);
+
+        // 1. NO BORRAMOS la conexión del mapa. El canal (tx) sigue siendo válido 
+        //    y la tarea (rx) sigue viva reintentando.
+        // self.central_connections.remove(&msg.central_id); // <--- ¡BORRA O COMENTA ESTA LÍNEA!
+
+        // 2. Solo nos importa si se cayó el que pensábamos que era el líder
+        if self.current_leader_id == Some(msg.central_id) {
+            println!("[Coord. {}] El líder actual ({}) se ha caído. Pausando envíos hasta nuevo aviso.", self.id, msg.central_id);
+            self.current_leader_id = None;
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

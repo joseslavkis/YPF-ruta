@@ -769,13 +769,15 @@ impl CentralServer {
         }
     }
 }
-
 impl Handler<ActMsgRegisterSubserver> for CentralServer {
     type Result = ();
     fn handle(&mut self, msg: ActMsgRegisterSubserver, _ctx: &mut Context<Self>) -> Self::Result {
 
+        self.active_subservers.insert(msg.subserver_id, msg.tx.clone());
+        println!("[Central {}] Subservidor {} registrado (Total: {}).", self.id, msg.subserver_id, self.active_subservers.len());
+
         if !self.is_leader {
-            println!("[Central {}] (Replica) Rechazando subservidor {}, redirigiendo a líder {:?}", self.id, msg.subserver_id, self.leader_id);
+            println!("[Central {}] (Replica) Notificando a Subservidor {} sobre el líder actual.", self.id, msg.subserver_id);
             if let Some(leader_id) = self.leader_id {
                 if let Some(addr) = self.get_listen_addr_by_id(leader_id) {
                     let _ = msg.tx.try_send(CentralToSubserverMsg::NotLeader {
@@ -784,23 +786,23 @@ impl Handler<ActMsgRegisterSubserver> for CentralServer {
                     });
                 }
             }
-            return;
-        }
-        println!("[Central {}] Enviando snapshot inicial a Subservidor {}", self.id, msg.subserver_id);
-        let mut all_cards_map: HashMap<usize, FullCardData> = HashMap::new();
-        for (card_id, card_data) in &self.all_cards {
-            all_cards_map.insert(*card_id, card_data.clone().into());
-        }
-        let bulk_msg = CentralToSubserverMsg::GlobalCacheBulkUpdate(MsgGlobalCacheBulkUpdate {
-            all_cards: all_cards_map,
-        });
-        let _ = msg.tx.try_send(bulk_msg);
+        } else {
+            println!("[Central {}] (Líder) Enviando snapshot a Subservidor {}.", self.id, msg.subserver_id);
 
-        println!(
-            "[Central {}] (Líder) Subservidor {} conectado y registrado.",
-            self.id, msg.subserver_id
-        );
-        self.active_subservers.insert(msg.subserver_id, msg.tx);
+            let mut all_cards_map: HashMap<usize, FullCardData> = HashMap::new();
+            for (card_id, card_data) in &self.all_cards {
+                all_cards_map.insert(*card_id, card_data.clone().into());
+            }
+            let bulk_msg = CentralToSubserverMsg::GlobalCacheBulkUpdate(MsgGlobalCacheBulkUpdate {
+                all_cards: all_cards_map,
+            });
+            let _ = msg.tx.try_send(bulk_msg);
+
+            if let Some(addr) = self.get_my_listen_addr() {
+                let info = MsgNewLeader { new_leader_id: self.id as u32, new_leader_addr: addr.to_string() };
+                let _ = msg.tx.try_send(CentralToSubserverMsg::NewLeader(info));
+            }
+        }
     }
 }
 impl Handler<ActMsgSubserverDisconnected> for CentralServer {
