@@ -174,6 +174,30 @@ impl Administrator {
             true
         }
     }
+
+    fn ensure_connection_to_leader(&mut self, leader_id: usize, addr: Option<SocketAddr>, ctx: &mut Context<Self>) {
+        if self.central_connections.contains_key(&leader_id) {
+            return;
+        }
+
+        let Some(addr) = addr else {
+            println!("[Coord {}] No tengo dirección para el nuevo líder {}", self.id, leader_id);
+            return;
+        };
+
+
+        let (tx, rx) = mpsc::channel(100);
+        self.central_connections.insert(leader_id, tx);
+
+        actix::spawn(launch_dedicated_admin_connector(
+            self.id,
+            leader_id,
+            addr,
+            ctx.address(),
+            rx,
+        ));
+    }
+
 }
 
 impl Actor for Administrator {
@@ -235,12 +259,14 @@ impl Handler<ActMsgCliCommand> for Administrator {
 
 impl Handler<ActMsgAdminResponse> for Administrator {
     type Result = ();
-    fn handle(&mut self, msg: ActMsgAdminResponse, _ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(&mut self, msg: ActMsgAdminResponse, ctx: &mut Context<Self>) -> Self::Result {
 
         match &msg.0 {
-            CentralToAdminMsg::NotLeader { leader_id, .. } => {
+            CentralToAdminMsg::NotLeader { leader_id, leader_addr } => {
                 let lid = *leader_id as usize;
+                let addr = leader_addr.parse::<SocketAddr>().expect("Dirección inválida");
                 self.current_leader_id = Some(lid);
+                self.ensure_connection_to_leader(lid, Option::from(addr), ctx);
 
                 if let Some(cmd) = &self.pending_command {
                     self.send_to_leader(cmd.clone());
@@ -249,7 +275,9 @@ impl Handler<ActMsgAdminResponse> for Administrator {
             }
             CentralToAdminMsg::LeaderChanged(info) => {
                 let lid = info.new_leader_id as usize;
+                let addr = info.new_leader_addr.parse::<SocketAddr>().expect("Dirección inválida");
                 self.current_leader_id = Some(lid);
+                self.ensure_connection_to_leader(lid, Option::from(addr), ctx);
                 return;
             }
             _ => {
@@ -304,10 +332,13 @@ async fn launch_dedicated_admin_connector(
     cerebro_addr: Addr<Administrator>,
     mut receiver: Receiver<AdminToCentralMsg>,
 ) {
-    loop {
+    let mut retry_delay = Duration::from_secs(1);
 
+    loop {
         match TcpStream::connect(central_addr).await {
             Ok(stream) => {
+                retry_delay = Duration::from_secs(1);
+
                 let (mut reader, mut writer) = stream.into_split();
 
                 let handshake = MsgHandshakeCentralServer {
@@ -318,8 +349,8 @@ async fn launch_dedicated_admin_connector(
                 if let Ok(payload) = bincode::serialize(&handshake) {
                     let len = payload.len() as u32;
                     if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
-                        println!("[Admin {}] Falla handshake con {}", admin_id, central_id);
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
                         continue;
                     }
                 }
@@ -346,7 +377,6 @@ async fn launch_dedicated_admin_connector(
                                     match bincode::deserialize::<CentralToAdminMsg>(&buf) {
                                         Ok(msg) => {
                                             cerebro_addr.do_send(ActMsgAdminResponse(msg));
-
                                         }
                                         Err(_) => {}
                                     }
@@ -357,12 +387,11 @@ async fn launch_dedicated_admin_connector(
                     }
                 }
             }
-            Err(_) => {
-                //silencioso para no spamear consola si está caído
-            }
+            Err(_) => {}
         }
 
         cerebro_addr.do_send(ActMsgAdminCentralDisconnected { central_id });
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(retry_delay).await;
+        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
     }
 }

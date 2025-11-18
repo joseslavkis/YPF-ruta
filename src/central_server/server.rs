@@ -818,14 +818,10 @@ impl Handler<ActMsgSubserverDisconnected> for CentralServer {
     }
 }
 
-// En src/central_server/server.rs
-
 impl Handler<ActMsgRegisterAdmin> for CentralServer {
     type Result = ();
     fn handle(&mut self, msg: ActMsgRegisterAdmin, _ctx: &mut Context<Self>) -> Self::Result {
 
-        // 1. SIEMPRE REGISTRAR AL CLIENTE PRIMERO
-        // Esto es vital para que las réplicas puedan enviar "LeaderChanged" en el futuro.
         self.active_admins.insert(msg.admin_id, msg.tx.clone());
         println!("[Central {}] Admin {} registrado (Total: {}).", self.id, msg.admin_id, self.active_admins.len());
 
@@ -840,13 +836,10 @@ impl Handler<ActMsgRegisterAdmin> for CentralServer {
                     });
                 }
             }
-            // ¡¡¡ NO HACER RETURN !!! El cliente ya está conectado a la malla.
         } else {
-            // Caso Líder: Saludar
             println!("[Central {}] (Líder) Admin {} conectado.", self.id, msg.admin_id);
             if let Some(addr) = self.get_my_listen_addr() {
                 let info = MsgNewLeader { new_leader_id: self.id as u32, new_leader_addr: addr.to_string() };
-                // Enviamos LeaderChanged para confirmar que este es el líder
                 let _ = msg.tx.try_send(CentralToAdminMsg::LeaderChanged(info));
             }
         }

@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::time::Duration;
 
 pub type CardId = usize;
 pub type CompanyId = usize;
 pub type StationId = usize;
 pub type AdminId = usize;
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// Información del combustible elegido en una solicitud de carga.
 /// Se usa para calcular el monto total (litros * precio).
