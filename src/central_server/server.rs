@@ -786,6 +786,15 @@ impl Handler<ActMsgRegisterSubserver> for CentralServer {
             }
             return;
         }
+        println!("[Central {}] Enviando snapshot inicial a Subservidor {}", self.id, msg.subserver_id);
+        let mut all_cards_map: HashMap<usize, FullCardData> = HashMap::new();
+        for (card_id, card_data) in &self.all_cards {
+            all_cards_map.insert(*card_id, card_data.clone().into());
+        }
+        let bulk_msg = CentralToSubserverMsg::GlobalCacheBulkUpdate(MsgGlobalCacheBulkUpdate {
+            all_cards: all_cards_map,
+        });
+        let _ = msg.tx.try_send(bulk_msg);
 
         println!(
             "[Central {}] (Líder) Subservidor {} conectado y registrado.",
