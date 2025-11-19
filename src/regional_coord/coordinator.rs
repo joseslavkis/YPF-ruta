@@ -11,7 +11,7 @@ pub use crate::utils::messages::{
     MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, StationListenerClientType,
     StationToSubserverMsg, SubserverToCentralMsg, SubserverToStationMsg,
 };
-use crate::utils::types::{BulkId, CentralServerClientType, FullCardData, PendingBulk, SubserverClientType, BULK_ACK_TIMEOUT_SECS, BULK_MIN_AMOUNT, BULK_TIMEOUT_SECS, MAX_RETRY_DELAY};
+use crate::utils::types::{BulkId, CentralServerClientType, FullCardData, OfflineBatchId, PendingBulk, SubserverClientType, BULK_ACK_TIMEOUT_SECS, BULK_MIN_AMOUNT, BULK_TIMEOUT_SECS, MAX_RETRY_DELAY};
 use actix::prelude::*;
 use std::collections::HashMap;
 use std::mem::take;
@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::time::{interval, Instant};
-use crate::utils::messages::{ActMsgBulkRetry, MsgCoordinator};
+use crate::utils::messages::{ActMsgBulkRetry, ActMsgReportOfflineSalesBulk, MsgCoordinator, MsgOfflineAck};
 
 #[derive(Debug, Clone)]
 pub struct StationNotificationRetry {
@@ -73,6 +73,7 @@ pub struct RegionalCoordinator {
     current_leader_id: Option<usize>,//leader id de los servers centrales
     pending_bulks: HashMap<BulkId, PendingBulk>,
     bulk_id_counter: BulkId,
+    last_processed_batch_per_station: HashMap<u32, OfflineBatchId>,
 }
 
 impl RegionalCoordinator {
@@ -110,6 +111,7 @@ impl RegionalCoordinator {
             current_leader_id: None,
             pending_bulks: HashMap::new(),
             bulk_id_counter: 1,
+            last_processed_batch_per_station: HashMap::new(),
         })
     }
 
@@ -120,6 +122,13 @@ impl RegionalCoordinator {
                 .parse::<SocketAddr>()
                 .ok()
         })
+    }
+
+    fn send_offline_ack(&mut self, station_id: u32, batch_id: u64) {
+        if let Some(tx) = self.active_stations.get(&station_id) {
+            let ack = SubserverToStationMsg::OfflineAck(MsgOfflineAck { station_id, batch_id });
+            let _ = tx.try_send(ack);
+        }
     }
 
     fn schedule_bulk_ack_check(&self, ctx: &mut Context<Self>) {
@@ -712,8 +721,8 @@ async fn run_station_connection_loop(
                             Ok(StationToSubserverMsg::PaymentRequest(req)) => {
                                 coordinator_addr.do_send(ActMsgStationPaymentRequest { station_id, request: req });
                             }
-                            Ok(StationToSubserverMsg::ReportOfflineSale(report)) => {
-                                coordinator_addr.do_send(ActMsgStationOfflineSale { station_id, sale: report.sale });
+                            Ok(StationToSubserverMsg::ReportOfflineSalesBulk(report)) => {
+                                coordinator_addr.do_send(ActMsgReportOfflineSalesBulk(report));
                             }
                             Err(_) => {}
                         }
@@ -795,6 +804,42 @@ impl Handler<ActMsgRegisterPeer> for RegionalCoordinator {
                 if act.leader_id.is_none() { act.start_election(ctx); }
             });
         }
+    }
+}
+
+impl Handler<ActMsgReportOfflineSalesBulk> for RegionalCoordinator {
+    type Result = ();
+
+    fn handle(&mut self, msg: ActMsgReportOfflineSalesBulk, _ctx: &mut Context<Self>) -> Self::Result {
+        let report = msg.0;
+
+        let last_id = *self.last_processed_batch_per_station
+            .get(&report.station_id)
+            .unwrap_or(&0);
+
+        if report.batch_id <= last_id {
+            println!("[Coord {}] Ignorando lote duplicado #{} de Estación {} (Ya procesado hasta #{}). Reenviando ACK.",
+                     self.id, report.batch_id, report.station_id, last_id);
+
+            self.send_offline_ack(report.station_id, report.batch_id);
+            return;
+        }
+
+        println!("[Coord {}] Procesando Lote #{} de Estación {} ({} ventas).",
+                 self.id, report.batch_id, report.station_id, report.sales.len());
+
+        for sale in report.sales {
+            *self.unreported_spent.entry(sale.card_id).or_insert(0) += sale.price_amount;
+
+            if let Some(cache) = self.card_cache.get_mut(&sale.card_id) {
+                cache.last_known_global_spent += sale.price_amount;
+            }
+        }
+
+        self.last_processed_batch_per_station.insert(report.station_id, report.batch_id);
+        self.send_offline_ack(report.station_id, report.batch_id);
+
+        self.send_bulk_if_needed(false);
     }
 }
 
@@ -973,11 +1018,6 @@ impl Handler<ActMsgCentralDisconnected> for RegionalCoordinator {
     }
 }
 
-
-impl Handler<ActMsgStationOfflineSale> for RegionalCoordinator {
-    type Result = ();
-    fn handle(&mut self, _msg: ActMsgStationOfflineSale, _ctx: &mut Context<Self>) -> Self::Result { todo!() }
-}
 impl Handler<ActMsgBulkTimeout> for RegionalCoordinator {
     type Result = ();
     fn handle(&mut self, _msg: ActMsgBulkTimeout, _ctx: &mut Context<Self>) -> Self::Result { self.send_bulk_if_needed(true); }

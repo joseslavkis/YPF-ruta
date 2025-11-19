@@ -3,7 +3,7 @@ pub(crate) use crate::utils::types::{
     CentralCardData, CentralCompanyData, Fuel, FullCardData, LockedResource, OfflineSale,
     StationCardCache,
 };
-use crate::utils::types::{BulkId, CentralServerClientType, SubserverClientType};
+use crate::utils::types::{BulkId, CentralServerClientType, OfflineBatchId, SubserverClientType};
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -11,6 +11,41 @@ use std::net::SocketAddr;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MsgReportOfflineSalesBulk {
+    pub station_id: u32,
+    pub batch_id: OfflineBatchId,
+    pub sales: Vec<OfflineSale>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+/// Subservidor -> Estación: Confirmación de que el lote fue procesado.
+pub struct MsgOfflineAck {
+    pub station_id: u32,
+    pub batch_id: OfflineBatchId,
+}
+
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum StationToSubserverMsg {
+    PaymentRequest(MsgPaymentRequest),
+    ReportOfflineSalesBulk(MsgReportOfflineSalesBulk),
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum SubserverToStationMsg {
+    PaymentResponse(MsgPaymentResponse),
+    OfflineAck(MsgOfflineAck),
+    NewLeader(MsgNewLeader),
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgReportOfflineSalesBulk(pub MsgReportOfflineSalesBulk);
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgOfflineAck(pub MsgOfflineAck);
 #[derive(Message, Serialize, Deserialize)]
 #[rtype(result = "()")]
 /// Admin -> Central (TCP envuelto): Solicitud para crear una nueva compañía con límite global inicial.
@@ -238,22 +273,6 @@ pub struct ActMsgSendToStation(pub SubserverToStationMsg);
 pub struct ActMsgStationDisconnected {
     pub station_id: u32,
 }
-//enum para mensajes de estación a subserver (para deserialización en oreja)
-#[derive(Serialize, Deserialize, Debug)]
-/// Estación -> Subservidor (TCP): Mensajes que la oreja del subservidor puede recibir.
-pub enum StationToSubserverMsg {
-    PaymentRequest(MsgPaymentRequest),
-    ReportOfflineSale(MsgReportOfflineSale),
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-/// Subservidor -> Estación (TCP): Respuestas posibles.
-pub enum SubserverToStationMsg {
-    PaymentResponse(MsgPaymentResponse),
-    SyncAck(MsgSyncAck),
-    NewLeader(MsgNewLeader),
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Subservidor -> Central (TCP): Mensajes enviados hacia el servidor central.
 pub enum SubserverToCentralMsg {

@@ -1027,7 +1027,7 @@ impl Handler<MsgReportBulk> for CentralServer {
                     "[Central {}] Advertencia: Se recibió un reporte Bulk para card_id {} desconocida (ignorado).",
                     self.id, card_id
                 );
-                success = false;
+                success = true;
             }
         }
         if !repl_bulks.is_empty() {

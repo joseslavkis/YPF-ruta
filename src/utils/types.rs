@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
 
+pub type OfflineBatchId = u64;
 pub type CardId = usize;
 pub type CompanyId = usize;
 pub type StationId = usize;

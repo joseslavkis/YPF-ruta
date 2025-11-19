@@ -1,12 +1,7 @@
 use crate::config::ProcesoInfo;
 use crate::station::pump::Pump;
-use crate::utils::messages::{
-    ActMsgPaymentResponse, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost,
-    MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver,
-    MsgPaymentRequest, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg,
-    SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse,
-};
-use crate::utils::types::{OfflineSale, StationCardCache, SubserverClientType};
+use crate::utils::messages::{ActMsgOfflineAck, ActMsgPaymentResponse, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgPaymentRequest, MsgReportOfflineSalesBulk, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse};
+use crate::utils::types::{OfflineBatchId, OfflineSale, StationCardCache, SubserverClientType};
 use actix::prelude::*;
 use bincode;
 use rand::Rng;
@@ -37,6 +32,8 @@ pub struct Station {
     pending_requests: HashMap<u64, Addr<Pump>>,
     ear_tx: Option<Sender<Vec<u8>>>,
     pump_addrs: Vec<Addr<Pump>>,
+    pending_ack_buffer: Option<(OfflineBatchId, Vec<OfflineSale>)>,
+    batch_id_counter: OfflineBatchId,
 }
 
 impl Station {
@@ -60,6 +57,31 @@ impl Station {
             pending_requests: HashMap::new(),
             ear_tx: None,
             pump_addrs: Vec::with_capacity(NUM_PUMPS),
+            pending_ack_buffer: None,
+            batch_id_counter: 1,
+        }
+    }
+    fn try_send_pending_batch(&mut self) {
+        if !self.offline_buffer.is_empty() && self.pending_ack_buffer.is_none() {
+            let batch_id = self.batch_id_counter;
+            self.batch_id_counter += 1;
+
+            let sales_to_send = std::mem::take(&mut self.offline_buffer);
+
+            println!("[Estación {}]: Enviando BULK #{} ({} ventas).", self.id, batch_id, sales_to_send.len());
+
+            let msg = MsgReportOfflineSalesBulk {
+                station_id: self.id,
+                batch_id,
+                sales: sales_to_send.clone(),
+            };
+
+            self.pending_ack_buffer = Some((batch_id, sales_to_send));
+
+            if let Some(tx) = &self.ear_tx {
+                let payload = bincode::serialize(&StationToSubserverMsg::ReportOfflineSalesBulk(msg)).unwrap();
+                let _ = tx.try_send(payload);
+            }
         }
     }
 }
@@ -408,9 +430,9 @@ async fn launch_station_ear(
                                         Ok(SubserverToStationMsg::PaymentResponse(response)) => {
                                             cerebro_addr.do_send(ActMsgPaymentResponse(response));
                                         }
-                                        Ok(SubserverToStationMsg::SyncAck(_ack)) => {
-                                            println!("[Estación {} Oreja]: Recibido MsgSyncAck (Handler no implementado)", station_id);
-                                            todo!()
+                                        Ok(SubserverToStationMsg::OfflineAck(_ack)) => {
+                                            println!("[Estación {} Oreja]: Recibido OfflineAck", station_id);
+                                            cerebro_addr.do_send(ActMsgOfflineAck(_ack));
                                         }
                                         Ok(SubserverToStationMsg::NewLeader(new_leader)) => {
                                             println!(
@@ -472,18 +494,60 @@ async fn launch_station_ear(
 impl Handler<MsgAskForSale> for Station {
     type Result = ();
 
-    /// Gestiona una solicitud de venta: aprueba localmente si OFFLINE o la envía al subservidor.
     fn handle(&mut self, msg: MsgAskForSale, _ctx: &mut Context<Self>) -> Self::Result {
         println!(
             "[Estación {}] (Cerebro): Recibida MsgAskForSale de Surtidor.",
             self.id
         );
-        //todo!: Por ahora hacemos que si esta offline apruebe todo
+
         if !self.is_online {
-            println!("[Estación {}]: OFFLINE. Aprobando venta.", self.id);
+            println!("[Estación {}]: OFFLINE. Consultando caché local para tarjeta {}.", self.id, msg.card_id);
+
+            let approved = if let Some(cache) = self.card_cache.get(&msg.card_id) {
+                let estimated_spent = cache.last_known_global_spent + msg.amount_price;
+
+                if estimated_spent > cache.soft_limit_price {
+                    println!("[Estación {}]: RECHAZADA Offline. Supera Soft Limit ({} > {}).",
+                             self.id, estimated_spent, cache.soft_limit_price);
+                    false
+                } else {
+                    println!("[Estación {}]: APROBADA Offline (En caché y dentro de límites).", self.id);
+                    true
+                }
+            } else {
+                println!("[Estación {}]: APROBADA Offline (No en caché - Blind Approval).", self.id);
+                true
+            };
+
+            if approved {
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+
+                let sale = OfflineSale {
+                    card_id: msg.card_id,
+                    price_amount: msg.amount_price,
+                    timestamp,
+                    approval_reason: "OfflineCache".to_string(),
+                };
+
+                self.offline_buffer.push(sale);
+
+                if let Some(cache) = self.card_cache.get_mut(&msg.card_id) {
+                    cache.last_known_global_spent += msg.amount_price;
+                    println!("[Estación {}]: Caché local actualizada offline. Nuevo gasto conocido: {}",
+                             self.id, cache.last_known_global_spent);
+                }
+            }
+
             msg.pump_addr.do_send(MsgFinalDecision {
-                approved: true,
-                reason: Some("Estación sin conexión".to_string()),
+                approved,
+                reason: Some(if approved {
+                    "Aprobado por protocolo Offline".to_string()
+                } else {
+                    "Rechazado Offline (Límites excedidos)".to_string()
+                }),
             });
             return;
         }
@@ -545,6 +609,12 @@ impl Handler<ActMsgPaymentResponse> for Station {
             self.id, response.transaction_id
         );
 
+        if let Some(updated_cache) = response.cache_data {
+            self.card_cache.insert(response.card_id, updated_cache);
+            println!("[Estación {}]: Caché refrescada para tarjeta {} tras venta online.",
+                     self.id, response.card_id);
+        }
+
         if let Some(pump_addr) = self.pending_requests.remove(&response.transaction_id) {
             pump_addr.do_send(MsgFinalDecision {
                 approved: response.approved,
@@ -561,30 +631,40 @@ impl Handler<ActMsgPaymentResponse> for Station {
 
 impl Handler<MsgConnectionLost> for Station {
     type Result = ();
-
-    /// Cambia la estación a modo OFFLINE si la conexión se pierde.
     fn handle(&mut self, _msg: MsgConnectionLost, _ctx: &mut Context<Self>) -> Self::Result {
         if self.is_online {
-            println!(
-                "[Estación {}] (Cerebro): Conexión perdida. Modo OFFLINE.",
-                self.id
-            );
+            println!("[Estación {}]: Conexión perdida. Pasando a Offline.", self.id);
             self.is_online = false;
+
+            if let Some((_, sales)) = self.pending_ack_buffer.take() {
+                println!("[Estación {}]: Restaurando {} ventas no confirmadas.", self.id, sales.len());
+                self.offline_buffer.splice(0..0, sales);
+            }
+        }
+    }
+}
+impl Handler<MsgConnectionRestored> for Station {
+    type Result = ();
+    fn handle(&mut self, _msg: MsgConnectionRestored, _ctx: &mut Context<Self>) -> Self::Result {
+        if !self.is_online {
+            self.is_online = true;
+            println!("[Estación {}]: Conexión restaurada. Intentando sincronizar...", self.id);
+            self.try_send_pending_batch();
         }
     }
 }
 
-impl Handler<MsgConnectionRestored> for Station {
+impl Handler<ActMsgOfflineAck> for Station {
     type Result = ();
+    fn handle(&mut self, msg: ActMsgOfflineAck, _ctx: &mut Context<Self>) -> Self::Result {
+        let ack = msg.0;
+        if let Some((pending_id, _)) = &self.pending_ack_buffer {
+            if *pending_id == ack.batch_id {
+                println!("[Estación {}]: ACK recibido para Lote #{}. Vaciado confirmado.", self.id, ack.batch_id);
+                self.pending_ack_buffer = None;
 
-    /// Cambia la estación a modo ONLINE al restaurarse la conexión.
-    fn handle(&mut self, _msg: MsgConnectionRestored, _ctx: &mut Context<Self>) -> Self::Result {
-        if !self.is_online {
-            println!(
-                "[Estación {}] (Cerebro): Conexión recuperada. Modo ONLINE.",
-                self.id
-            );
-            self.is_online = true;
+                self.try_send_pending_batch();
+            }
         }
     }
 }
