@@ -1,0 +1,17 @@
+[
+  { "id": 1, "role": "central_server", "ip": "127.0.0.1", "port": 8001 },
+  { "id": 2, "role": "central_server", "ip": "127.0.0.1", "port": 8002 },
+  { "id": 3, "role": "central_server", "ip": "127.0.0.1", "port": 8003 },
+
+  { "id": 11, "role": "subservidor", "ip": "127.0.0.1", "port": 8011 },
+  { "id": 12, "role": "subservidor", "ip": "127.0.0.1", "port": 8012 },
+  { "id": 13, "role": "subservidor", "ip": "127.0.0.1", "port": 8013 },
+
+  { "id": 21, "role": "subservidor", "ip": "127.0.0.1", "port": 8021 },
+  { "id": 22, "role": "subservidor", "ip": "127.0.0.1", "port": 8022 },
+  { "id": 23, "role": "subservidor", "ip": "127.0.0.1", "port": 8023 },
+
+  { "id": 31, "role": "subservidor", "ip": "127.0.0.1", "port": 8031 },
+  { "id": 32, "role": "subservidor", "ip": "127.0.0.1", "port": 8032 },
+  { "id": 33, "role": "subservidor", "ip": "127.0.0.1", "port": 8033 }
+]

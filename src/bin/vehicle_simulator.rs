@@ -3,7 +3,9 @@ use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tp_grupal_arustrados::config::{self, ProcesoInfo};
-use tp_grupal_arustrados::utils::messages::{VehicleChargeRequest, VehicleChargeResponse};
+use tp_grupal_arustrados::utils::messages::{
+    MsgHandshakeStation, StationListenerClientType, VehicleChargeRequest, VehicleChargeResponse,
+};
 use tp_grupal_arustrados::utils::types::Fuel;
 
 fn find_station_addr(map: &HashMap<usize, ProcesoInfo>, station_id: usize) -> Option<SocketAddr> {
@@ -19,14 +21,14 @@ fn find_station_addr(map: &HashMap<usize, ProcesoInfo>, station_id: usize) -> Op
 #[actix_rt::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 4 {
-        eprintln!("Uso: cargo run --bin vehicle_simulator <station_id> <card_id> <liters>");
+    if args.len() < 5 {
+        eprintln!("Uso: cargo run --bin vehicle_simulator <station_id> <card_id> <liters> <map_file>");
         std::process::exit(1);
     }
 
-    let (station_id, card_id, liters) = extract_info(args);
+    let (station_id, card_id, liters, file_name) = extract_info(args);
 
-    let config_map = match config::load_config("mapa.json") {
+    let config_map = match config::load_config(&file_name) {
         Ok(map) => map,
         Err(e) => {
             eprintln!("Error: No se pudo cargar mapa.json: {}", e);
@@ -61,6 +63,24 @@ async fn run_vehicle_simulation(
 
     match TcpStream::connect(station_addr).await {
         Ok(mut stream) => {
+            let handshake_msg = MsgHandshakeStation {
+                client_type: StationListenerClientType::Vehicle,
+            };
+            if let Ok(payload) = bincode::serialize(&handshake_msg) {
+                let len = payload.len() as u32;
+                if stream.write_u32(len).await.is_err() || stream.write_all(&payload).await.is_err()
+                {
+                    eprintln!("[Vehículo Tarj. {}] Error al enviar handshake.", card_id);
+                    return;
+                }
+            } else {
+                eprintln!(
+                    "[Vehículo Tarj. {}] Error al serializar handshake.",
+                    card_id
+                );
+                return;
+            }
+
             println!("[Vehículo Tarj. {}] Conectado.", card_id);
             let fuels = [("Regular", 900.0), ("Premium", 1050.0), ("Diesel", 1100.0)];
             let fuel = Fuel {
@@ -134,7 +154,7 @@ async fn run_vehicle_simulation(
     }
 }
 
-fn extract_info(args: Vec<String>) -> (usize, usize, f64) {
+fn extract_info(args: Vec<String>) -> (usize, usize, f64, String) {
     let station_id: usize = match args[1].parse() {
         Ok(id) => id,
         Err(_) => {
@@ -156,5 +176,6 @@ fn extract_info(args: Vec<String>) -> (usize, usize, f64) {
             std::process::exit(1);
         }
     };
-    (station_id, card_id, liters)
+    let file_name = args[4].to_string();
+    (station_id, card_id, liters, file_name)
 }
