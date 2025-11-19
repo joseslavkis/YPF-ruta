@@ -1,7 +1,7 @@
 use actix_rt::test as actix_test;
 use actix::prelude::*;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 
 use tp_grupal_arustrados::central_server::server::{
     ActMsgQueryHasAdmin, ActMsgQueryHasSubserver, CentralServer,
@@ -9,9 +9,7 @@ use tp_grupal_arustrados::central_server::server::{
 use tp_grupal_arustrados::config::ProcesoInfo;
 use tp_grupal_arustrados::utils::messages::ActMsgQueryLeader;
 use tp_grupal_arustrados::admin::admin::Administrator;
-use tp_grupal_arustrados::regional_coord::coordinator::{
-    ActMsgCentralForceReconnect, RegionalCoordinator,
-};
+use tp_grupal_arustrados::regional_coord::coordinator::RegionalCoordinator;
 
 fn mk_proc(id: usize, role: &str, port: u16) -> ProcesoInfo {
     ProcesoInfo {
@@ -31,9 +29,8 @@ async fn admin_auto_reconnects_to_new_leader() {
     let cs4 = CentralServer::new(4, base.clone()).unwrap().start();
     let cs12 = CentralServer::new(12, base.clone()).unwrap().start();
 
-    // Admin conecta inicialmente al follower 4
-    let admin_addr: SocketAddr = "127.0.0.1:18114".parse().unwrap();
-    let _admin = Administrator::new(1001, admin_addr, 1).start();
+    // Admin se conecta a todos los central_server definidos en el mapa (nuevo diseño multi-conn)
+    let _admin = Administrator::new(1001, base.clone(), 1).start();
 
     // Esperar elección
     actix_rt::time::sleep(std::time::Duration::from_secs(7)).await;
@@ -71,11 +68,9 @@ async fn coordinator_auto_reconnects_to_new_leader() {
     let cs5 = CentralServer::new(5, base.clone()).unwrap().start();
     let cs13 = CentralServer::new(13, base.clone()).unwrap().start();
 
-    let coord = RegionalCoordinator::new(301, base.clone()).unwrap().start();
+    let _coord = RegionalCoordinator::new(301, base.clone()).unwrap().start();
 
-    // Forzar conexión inicial del coordinador al follower 5
-    let follower_addr: SocketAddr = "127.0.0.1:18115".parse().unwrap();
-    coord.do_send(ActMsgCentralForceReconnect(follower_addr));
+    // El coordinador ahora abre conexiones dedicadas a todos los central_server presentes en el mapa
 
     // Esperar elección
     actix_rt::time::sleep(std::time::Duration::from_secs(7)).await;
