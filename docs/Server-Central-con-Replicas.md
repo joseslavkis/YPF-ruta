@@ -1,75 +1,85 @@
 # Server Central con Replicas
 
-- Introduccion.
+## Introducción
 
 Este documento describe la arquitectura y los flujos de operación del clúster de Servidor Central con réplicas (múltiples procesos "central_server") y sus clientes (Coordinadores Regionales, Estaciones y Admins). Se detalla el algoritmo de elección de líder (Bully), los mecanismos de replicación de estado, redirección y broadcast de liderazgo, así como las reconexiones automáticas de los clientes ante cambios de líder.
 
-Objetivos principales:
+### **Puntos más importantes**
 - Tener un único líder que atiende mutaciones y replica estado a followers/replicas.
 - Detectar caídas y elegir un nuevo líder sin intervención externa.
 - Redirigir clientes automáticamente hacia el líder.
 - Difundir (broadcast) el nuevo liderazgo a todos los interesados.
 - Reintentar/reconectar automática y consistentemente desde clientes.
-
 ---
 
-## Flujo detallado de como funciona para los siguientes casos:
+## Flujo detallado de caso feliz
 
 ### Inicio del sistema: Quienes participan, que sucede, quien se entera de que.
 
-Participantes:
+**Participantes:**
 - Servidores Centrales (réplicas): conforman un clúster con elección Bully.
 - Coordinadores Regionales: se conectan al Central (idealmente al líder) para consultas/actualizaciones.
 - Estaciones: se conectan a su Coordinador Regional.
-- Admins: se conectan al Central para administración.
+- Admins: se conectan al Central (líder o no) para administración.
 
-Secuencia típica:
+**Secuencia típica vista desde un servidor central:**
 1. Cada Central arranca su servidor unificado (acepta conexiones) y sus conectores P2P hacia otros Centrales. Se anuncia por handshake y se mantiene un ping/pong de liveness.
 2. Si no hay líder conocido, al conectar el primer peer o tras un pequeño delay de arranque, se dispara una elección Bully: el de mayor ID gana y se proclama líder.
 3. Al convertirse en líder, el Central:
    - Difunde Coordinator a los peers (followers/replica).
-   - Realiza un broadcast de estado inicial (FullSnapshot) a los followers.
+   - Realiza un broadcast de estado inicial (FullSnapshot) a los followers, solo si su versión no es vacía 
+   --> Para evitar el ascenso de subservers de ID alto pero sin información previa. En caso de ser este el caso,
+   se solicita una snapshot a las réplicas existentes para no poseer una versión vacía.
    - Programa chequeos periódicos de liderazgo/liveness como red de seguridad.
-4. Coordinadores Regionales:
-   - Intentan conectarse al Central usando la dirección del map. Si aterrizan en un follower, éste responde `NotLeader { leader_id, leader_addr }`.
-   - Al recibir `NotLeader` o `NewLeader` (broadcast), fuerzan reconexión al líder (ver `central_override_addr`).
-5. Admins siguen una lógica similar a los Coordinadores: se redirigen o reconectan al líder informado.
 
-Resultado: todos los clientes terminan conectados al líder y los followers listos para replicar.
+**Secuencia vista desde un coordinador regional y admin**
 
-### Caida de un lider: Quienes lo detectan, que sucede, como se actualizan sus valores.
+1. Los coordinadores regionales y admins arrancan y leen el mapa estático de servidores centrales. Lanzan una tarea para manejar la conexión con cada Central (tantas tareas como servers centrales haya).
 
-Detección:
-- Los peers detectan la caída del líder por cierre de socket o timeout de pong en el loop P2P.
-- El Central que detecta desconexión del líder (si lo rastreaba como tal) inicia `start_election` (Bully).
+2. Ambos detectan quién es el líder de 2 posibles formas:
+   - No muy típica: Si envían un mensaje a una réplica, ésta responde NotLeader { leader_id, leader_addr }.
+   - La más común: Al recibir NewLeader, mensaje análogo al de NotLeader proveniente del central server líder.
+   En ambos casos, se mantiene la conexión con todos los servers centrales, incluyendo el caído (reintento exponencial).
+3. El current_leader_id del coordinador regional o admin se actualiza y ahora la única tarea de conexión que maneja realmente tráfico relevante es la que conecta al líder actual.
 
-Elección y transición:
-1. Los nodos envían `Election` a IDs más altos. Si nadie responde `Ok`, se proclama líder (`become_leader`).
-2. El nuevo líder difunde `Coordinator` a los peers, y hace broadcast de `FullSnapshot` para sincronizar estado.
-3. Clientes:
-   - Followers responden `NotLeader` a Coordenadores/Admins aún conectados a ellos.
-   - El líder (o followers) envían `NewLeader` por broadcast.
-   - Coordinadores y Admins reciben `NotLeader`/`NewLeader`, actualizan `central_override_addr` y fuerzan reconexión al líder.
-4. El Coordinador Regional mantiene viva (si existe) una conexión previa a algún follower, lo que le permite enterarse de `NewLeader` aunque su conexión al líder caiga. Esto evita quedar reintentando una dirección obsoleta.
-
-Actualizaciones de valores internos (resumen):
-- Centrales:
-  - `is_leader`/`leader_id` se actualizan al elegir/proclamar.
-  - Followers reciben `Coordinator` y fijan `leader_id` al nuevo líder.
-- Coordinadores:
-  - `central_override_addr` se ajusta al `leader_addr` más reciente difundido.
-  - Se re-crea el conector al Central usando esa dirección y se reemplaza `central_conn_tx`.
-- Admins: análogo al Coordinador (redirigir/forzar reconexión).
+Resultado: todos los clientes terminan conectados al líder y los followers listos para replicar (con los subservers activos ya conectados).
 
 ### Otros flujos
 
-- Redirección desde followers:
-  - Cuando un cliente envía una operación a un follower, éste responde `NotLeader { leader_id, leader_addr }`. El cliente usa esa dirección para reconectarse al líder.
+**Redirección desde followers**
+  - Cuando un cliente envía una operación a un follower, este responde `NotLeader { leader_id, ... }`. El cliente tiene en cuenta
+  ese ID para saber cual tarea de conexión tomar como Conexión con el líder.
 
-- Broadcast de nuevo líder:
-  - Tras Bully, el líder (y/o followers) envían `NewLeader { id, addr }` a clientes conectados. Esto permite a clientes actualizar `central_override_addr` sin necesidad de polling.
+**Pérdida de mensajes**
 
-- Replicación de estado:
+Aquí se plantean los casos en el que el subserver por error envíe un mensaje **Crítico** a
+una réplica/follower que no es el líder (por ejemplo, levantamos el server central con ID
+más alto último).
+  - Mensajes desde el admin: el follower responde `NotLeader`, el admin actualiza su `current_leader_id` y reintenta.
+
+    ¿El admin va a tener que escribir el comando de nuevo? No, este se guarda en `pending_command` y se reenvía
+    después de un tiempo.
+  - Mensajes desde el coordinador regional: similar al admin, el follower responde `NotLeader`, el coordinador
+    actualiza su `current_leader_id` y reintenta más tarde cuando tiene la nueva conexión.
+    Tanto con `MsgBalanceCheckQuery` como con `MsgReportBulk`, ambos mensajes criticos.
+
+    En ambos casos los mensajes se vuelven a enviar automáticamente sin necesidad explícita
+    de un mensaje `NotLeader` (aunque obviamente se necesitará líder ID actualizado).
+
+**Broadcast de nuevo líder**
+    
+El broadcast de nuevo líder en el sistema es enviado por ambos el servidor central recién elegido como líder y sus servidores seguidores (Followers) conectados.
+
+Anuncio de Nuevo Líder:
+
+- Líder Asumido: Envía el anuncio (NewLeader o LeaderChanged) a todos los Subservidores y Administradores conectados directamente a él.
+
+- Seguidores (Followers): Tras recibir el anuncio del liderazgo a través del protocolo Bully, los seguidores retransmiten la información (NewLeader o LeaderChanged) a los Subservidores y Administradores que están conectados a ellos.
+
+Este enfoque garantiza que cada cliente sea notificado rápidamente por el servidor al que está conectado, minimizando la latencia de actualización.
+
+**Replicación de estado**
+
   - Solo el líder procesa mutaciones. Cada mutación genera una replicación incremental versionada hacia followers.
   - En la asunción de liderazgo, se envía un `FullSnapshot` para restablecer consistencia.
 
@@ -96,36 +106,47 @@ A continuación, las funciones y handlers agregados o destacados para soportar l
 - `broadcast_full_snapshot`: envía un snapshot completo del estado al asumir liderazgo.
 - `next_version`: gestiona el contador de versiones de estado.
 - `launch_peer_connector` / `run_peer_connection_loop`: conexiones P2P entre Centrales con ping/pong y reintentos.
+- Manejo de `MsgReportBulk` con `ACK`: Procesa el reporte y responde con BulkAck para confirmar durabilidad.
 - `launch_unified_server` / `handle_incoming_connection`: aceptar conexiones entrantes de peers/clients y despacharlas.
 - Handlers de clientes (Admin/Subserver) con redirección:
   - En `!is_leader`, responder `NotLeader { leader_id, leader_addr }`.
-- Mensaje `ActMsgBroadcastReplication`: definido en `utils/messages.rs` como punto de extensión para forzar un broadcast de replicación; actualmente no hay handler registrado en el Central.
+  - 
+### Coordinador Regional
 
-### Coordinador Regional (`src/regional_coord/coordinator.rs`)
-- Campo `central_override_addr: Option<SocketAddr>`: dirección del líder actual conocida por redirección/broadcast.
-- `get_central_server_addr`: prioriza `central_override_addr` sobre el mapa estático.
-- `ActMsgCentralForceReconnect(SocketAddr)`: mensaje interno para fijar `central_override_addr`, recrear el conector y redirigir tráfico al líder.
-- `launch_central_connector`: gestiona la conexión al Central (handshake, bucles de lectura/escritura, reintentos).
-- `handle_incoming`/`handle_outgoing`: serialización y ruteo de mensajes con el Central.
-- `ActMsgCentralMessage`: maneja `NotLeader`, `NewLeader`, `GlobalCacheUpdate`, `BalanceCheckResponse`.
+- `launch_dedicated_central_connector`: Reemplaza la conexión única simple. Ahora maneja la conexión a un ID específico.
+- `ActMsgCentralMessage`: maneja `NotLeader`, `NewLeader`, `GlobalCacheUpdate`, `GlobalCacheBulkUpdate`, `BalanceCheckResponse` y `BulkAck`.
+- `schedule_bulk_ack_check`/`ActMsgBulkRetry`: Mecanismo de fiabilidad que reinyecta gastos si no llega el ACK..
 - Bully P2P entre subservidores: `start_election`, `become_leader`, `ActMsgPeerMessage` (Election/Ok/Coordinator), `ActMsgPeerDisconnected` (dispara elección si cae el líder), `ActMsgElectionTimeout`.
 - P2P infra: `launch_peer_connector` y `run_peer_connection_loop` con ping/pong y timeouts.
+- `ensure_connection_to_leader`: para gestionar el cambio inmediato de IP/Puerto del líder.
 - Notificación a Estaciones al ser líder: `notify_stations_new_leader` y helper `notify_station_new_leader(...)` (TCP + handshake + `SubserverToStationMsg::NewLeader`).
 - Reintentos de notificación: `StationNotificationRetry` + `ActMsgRegisterFailedNotifications` + `ActMsgRetryNotifyStations` + `ActMsgAddRetries` (backoff escalonado, limpieza si deja de ser líder).
 - Reporte en lote: `send_bulk_if_needed(force: bool)`, `schedule_bulk_timeout_check`, `ActMsgBulkTimeout`.
 - Otros handlers: `ActMsgRegisterStation`, `ActMsgRegisterPeer`, `ActMsgStationDisconnected`, `ActMsgSendToCentral`, `ActMsgCentralConnected`, `ActMsgCentralDisconnected`.
 
 ### Admin (resumen)
-- `ActMsgAdminForceReconnect` (análogo al Coordinador): fuerza reconexión al líder cuando recibe `NotLeader`/broadcast.
+- `launch_dedicated_admin_connector`: Nueva infraestructura para conectar a un ID específico (similar al coordinador).
 
----
+- `ensure_connection_to_leader`: Gestiona el cambio de dirección IP/Puerto cuando llega un NotLeader o LeaderChanged.
+
+- `schedule_command_timeout` / `ActMsgAdminCommandTimeout`: Mecanismo de fiabilidad. Si se envía un comando y no hay respuesta en N segundos, se reintenta automáticamente.
+
+- `send_to_leader`: Ahora guarda el estado (pending_command, command_sent_at) para permitir los reintentos.
 
 ## Notas de diseño y consideraciones
-- Conexiones concurrentes: no se cierran explícitamente conexiones previas al recibir redirecciones; esto permite enterarse de `NewLeader` aunque se haya caído la conexión al líder. Puede afinarse si se desea reducir sockets abiertos.
+- Conexiones concurrentes: Se mantienen conexiones abiertas con múltiples servidores centrales para minimizar el tiempo de descubrimiento del nuevo líder (NotLeader/NewLeader). 
+Trade-off: Mayor consumo de sockets/file descriptors a cambio de menor latencia en la reconvergencia.
 - Liveness: ping/pong con timeouts cortos acelera la detección de fallos; ajustar timers según entorno.
 - Replicación: snapshot al asumir liderazgo y mutaciones incrementales versionadas mantienen consistencia eventual entre followers.
-- Seguridad: los handlers ignoran envíos cuando los canales están llenos y reintentan; considerar métricas/alertas si fuese necesario.
-
+- Control de Flujo y Saturación: Los actores protegen su buzón de mensajes descartando envíos cuando los canales
+internos (mpsc) están llenos, evitando el desbordamiento de memoria en cascada bajo alta carga
+- Estado en Clientes: A diferencia de clientes 'stateless' puros, 
+tanto el Administrador como el Coordinador mantienen estado volátil de las 
+operaciones en curso (pending_command, pending_risk_checks). 
+Esto permite enmascarar fallos transitorios (cambios de líder) reintentando la operación automáticamente sin que el usuario o la estación deban intervenir.
+- Fiabilidad de Datos: El sistema implementa un mecanismo de confirmación explícita (ACK) para reportes críticos (Bulks de gastos).
+El Coordinador retiene los datos en memoria (pending_bulks) y los reinyecta para reenvío si no recibe confirmación del Líder en un tiempo determinado o si la conexión cae. 
+Esto garantiza que no se pierda facturación ante fallos de red o del servidor.
 ---
 
 ## Pruebas
