@@ -59,12 +59,11 @@ fn extract_info() -> (u32, String) {
 }
 
 pub fn extract_config_map(file_name: String) -> HashMap<usize, ProcesoInfo> {
-    let config_map = match config::load_config(&file_name) {
+    match config::load_config(&file_name) {
         Ok(map) => map,
         Err(e) => {
             eprintln!("[Error]: No se pudo cargar mapa.json: {}", e);
             std::process::exit(1);
         }
-    };
-    config_map
+    }
 }

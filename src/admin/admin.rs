@@ -374,59 +374,53 @@ async fn launch_dedicated_admin_connector(
     let mut retry_delay = Duration::from_secs(1);
 
     loop {
-        match TcpStream::connect(central_addr).await {
-            Ok(stream) => {
-                retry_delay = Duration::from_secs(1);
+        if let Ok(stream) = TcpStream::connect(central_addr).await {
+            retry_delay = Duration::from_secs(1);
 
-                let (mut reader, mut writer) = stream.into_split();
+            let (mut reader, mut writer) = stream.into_split();
 
-                let handshake = MsgHandshakeCentralServer {
-                    client_type: CentralServerClientType::AdminClient,
-                    id: admin_id,
-                };
+            let handshake = MsgHandshakeCentralServer {
+                client_type: CentralServerClientType::AdminClient,
+                id: admin_id,
+            };
 
-                if let Ok(payload) = bincode::serialize(&handshake) {
-                    let len = payload.len() as u32;
-                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
-                        tokio::time::sleep(retry_delay).await;
-                        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
-                        continue;
-                    }
+            if let Ok(payload) = bincode::serialize(&handshake) {
+                let len = payload.len() as u32;
+                if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
+                    continue;
                 }
+            }
 
-                cerebro_addr.do_send(ActMsgAdminConnected);
+            cerebro_addr.do_send(ActMsgAdminConnected);
 
-                loop {
-                    tokio::select! {
-                        Some(msg) = receiver.recv() => {
-                            let payload = match bincode::serialize(&msg) {
-                                Ok(p) => p,
-                                Err(_) => continue,
-                            };
-                            let len = payload.len() as u32;
-                            if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
-                                break;
-                            }
+            loop {
+                tokio::select! {
+                    Some(msg) = receiver.recv() => {
+                        let payload = match bincode::serialize(&msg) {
+                            Ok(p) => p,
+                            Err(_) => continue,
+                        };
+                        let len = payload.len() as u32;
+                        if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                            break;
                         }
-                        res = reader.read_u32() => {
-                            match res {
-                                Ok(len) if len > 0 => {
-                                    let mut buf = vec![0u8; len as usize];
-                                    if reader.read_exact(&mut buf).await.is_err() { break; }
-                                    match bincode::deserialize::<CentralToAdminMsg>(&buf) {
-                                        Ok(msg) => {
-                                            cerebro_addr.do_send(ActMsgAdminResponse(msg));
-                                        }
-                                        Err(_) => {}
-                                    }
+                    }
+                    res = reader.read_u32() => {
+                        match res {
+                            Ok(len) if len > 0 => {
+                                let mut buf = vec![0u8; len as usize];
+                                if reader.read_exact(&mut buf).await.is_err() { break; }
+                                if let Ok(msg) = bincode::deserialize::<CentralToAdminMsg>(&buf) {
+                                    cerebro_addr.do_send(ActMsgAdminResponse(msg));
                                 }
-                                _ => break,
                             }
+                            _ => break,
                         }
                     }
                 }
             }
-            Err(_) => {}
         }
 
         cerebro_addr.do_send(ActMsgAdminCentralDisconnected { central_id });

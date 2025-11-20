@@ -118,15 +118,14 @@ impl CentralServer {
             self.id, req.admin_id, req.company_id
         );
         let message;
-        if self.all_companies.contains_key(&req.company_id) {
-            message = format!("Error: Compañía {} ya existe.", req.company_id);
-        } else {
+
+        if let std::collections::hash_map::Entry::Vacant(e) = self.all_companies.entry(req.company_id) {
             let new_company = CentralCompanyData {
                 global_limit_price: req.global_limit,
                 current_global_spent: 0,
                 cards_in_company: HashSet::new(),
             };
-            self.all_companies.insert(req.company_id, new_company);
+            e.insert(new_company);
             message = format!(
                 "Compañía {} creada con límite {}.",
                 req.company_id, req.global_limit
@@ -135,7 +134,10 @@ impl CentralServer {
             // Replicación líder
             let ver = self.next_version();
             self.replicate_if_leader(CentralReplicationMsg::ApplyCompanyCreate { version: ver, company_id: req.company_id, global_limit: req.global_limit });
+        } else {
+            message = format!("Error: Compañía {} ya existe.", req.company_id);
         }
+        
         if admin_tx.try_send(CentralToAdminMsg::CreateResponse(
             MsgAdminCreateResponse {
                 success: !message.starts_with("Error"),
@@ -650,17 +652,17 @@ impl CentralServer {
 
         // Notificar coordinator
         let coordinator_msg = PeerToPeerMsg::Coordinator(self.id as u32);
-        for (peer_id, tx) in &self.active_peers {
+        for tx in self.active_peers.values() {
             let _ = tx.try_send(CentralPeerWireMsg::Peer(coordinator_msg.clone()));
         }
 
         // Notificar clientes
         if let Some(addr) = self.get_my_listen_addr() {
             let info = MsgNewLeader { new_leader_id: self.id as u32, new_leader_addr: addr.to_string() };
-            for (sid, tx) in &self.active_subservers {
+            for tx in self.active_subservers.values() {
                 let _ = tx.try_send(CentralToSubserverMsg::NewLeader(info.clone()));
             }
-            for (aid, tx) in &self.active_admins {
+            for tx in self.active_admins.values() {
                 let _ = tx.try_send(CentralToAdminMsg::LeaderChanged(info.clone()));
             }
         }
@@ -681,7 +683,7 @@ impl CentralServer {
 
     fn request_snapshot_from_peers(&self) {
         let req = CentralPeerWireMsg::Repl(CentralReplicationMsg::RequestFullSnapshot { server_id: self.id as u64 });
-        for (peer_id, tx) in &self.active_peers {
+        for tx in self.active_peers.values() {
             let _ = tx.try_send(req.clone());
         }
     }
@@ -1232,7 +1234,7 @@ impl Handler<ActMsgApplyReplication> for CentralServer {
 // Handler para enviar peer messages manualmente (broadcast)
 impl Handler<ActMsgSendToCentralPeer> for CentralServer {
     type Result = (); fn handle(&mut self, msg: ActMsgSendToCentralPeer, _ctx: &mut Context<Self>) -> Self::Result {
-        for (_peer_id, tx) in &self.active_peers { tx.try_send(CentralPeerWireMsg::Peer(msg.0.clone())).ok(); }
+        for tx in self.active_peers.values() { tx.try_send(CentralPeerWireMsg::Peer(msg.0.clone())).ok(); }
     }}
 
 impl Handler<ActMsgQueryLeader> for CentralServer {

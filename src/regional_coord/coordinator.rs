@@ -647,14 +647,11 @@ async fn launch_unified_server(
     println!("[Coord. {}] Escuchando en {}", coord_id, listen_addr);
 
     loop {
-        match listener.accept().await {
-            Ok((stream, addr)) => {
-                let addr_clone = coordinator_addr.clone();
-                actix::spawn(async move {
-                    handle_incoming_connection(coord_id, addr_clone, stream).await;
-                });
-            }
-            Err(_) => {}
+        if let Ok((stream, _)) = listener.accept().await {
+            let addr_clone = coordinator_addr.clone();
+            actix::spawn(async move {
+                handle_incoming_connection(coord_id, addr_clone, stream).await;
+            });
         }
     }
 }
@@ -994,12 +991,10 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                 if ack.success {
                     println!("[Coord {}] ACK recibido para Bulk ID {}. Limpiando pendientes.", self.id, ack.bulk_id);
                     self.pending_bulks.remove(&ack.bulk_id);
-                } else {
-                    if let Some(failed_bulk) = self.pending_bulks.remove(&ack.bulk_id) {
-                        println!("[Coord {}] Fallo reportado para Bulk ID {}. Reinsertando en unreported_spent para reintento.", self.id, ack.bulk_id);
-                        for (card_id, amount) in failed_bulk.bulks {
-                            *self.unreported_spent.entry(card_id).or_default() += amount;
-                        }
+                } else if let Some(failed_bulk) = self.pending_bulks.remove(&ack.bulk_id) {
+                    println!("[Coord {}] Fallo reportado para Bulk ID {}. Reinsertando en unreported_spent para reintento.", self.id, ack.bulk_id);
+                    for (card_id, amount) in failed_bulk.bulks {
+                        *self.unreported_spent.entry(card_id).or_default() += amount;
                     }
                 }
             }
@@ -1097,10 +1092,11 @@ impl Handler<ActMsgBulkRetry> for RegionalCoordinator {
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::messages::{SubserverToCentralMsg, SubserverToStationMsg};
+    use crate::utils::messages::{SubserverToStationMsg};
     use std::net::Ipv4Addr;
     use tokio::sync::mpsc;
     use std::time::Duration;

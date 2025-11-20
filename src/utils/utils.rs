@@ -10,14 +10,13 @@ use std::env;
 /// 
 /// Retorna: `HashMap<usize, ProcesoInfo>` indexado por `id`, que describe los procesos del sistema.
 pub fn extract_config_map() -> HashMap<usize, ProcesoInfo> {
-    let config_map = match config::load_config("mapa.json") {
+    match config::load_config("mapa.json") {
         Ok(map) => map,
         Err(e) => {
             eprintln!("[Error]: No se pudo cargar mapa.json: {}", e);
             std::process::exit(1);
         }
-    };
-    config_map
+    }
 }
 
 /// Obtiene el identificador (`u32`) del proceso desde los argumentos de la CLI (Interfaz de Línea de Comandos).
