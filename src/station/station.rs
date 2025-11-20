@@ -734,7 +734,8 @@ impl Handler<ActMsgGlobalCacheBulkUpdate> for Station {
                 hard_limit_price: new_data.hard_limit_price,
             };
 
-            self.card_cache.insert(card_id, station_data);
+        self.card_cache.insert(card_id, station_data);
+        println!("[Station {}] Actualizada mi cache por mensaje de subserver", self.id)
         }
     }
 }

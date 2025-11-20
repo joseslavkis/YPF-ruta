@@ -238,7 +238,13 @@ impl RegionalCoordinator {
         for (card_id, amount) in &bulk_to_send {
             if let Some(cache) = self.card_cache.get_mut(card_id) {
                 cache.last_known_global_spent += amount;
+
+            self.station_broadcast_accumulator += *amount as usize; 
             }
+        }
+            
+        if self.station_broadcast_accumulator >= STATION_BROADCAST_THRESHOLD {
+            self.update_stations_cache();
         }
 
         let pending = PendingBulk {
@@ -383,6 +389,7 @@ impl RegionalCoordinator {
 
     /// Función que se encarga de actualizar las caches de todas las estaciones
     fn update_stations_cache(&mut self) {
+        println!("Propagando cache a todas las estaciones");
         let msg = SubserverToStationMsg::GlobalCacheBulkUpdate(MsgGlobalCacheBulkUpdate {
             all_cards: self.card_cache.clone(),
         });
