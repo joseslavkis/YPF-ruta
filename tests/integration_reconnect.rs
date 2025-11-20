@@ -1,15 +1,15 @@
-use actix_rt::test as actix_test;
 use actix::prelude::*;
+use actix_rt::test as actix_test;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
+use tp_grupal_arustrados::admin::admin::Administrator;
 use tp_grupal_arustrados::central_server::server::{
     ActMsgQueryHasAdmin, ActMsgQueryHasSubserver, CentralServer,
 };
 use tp_grupal_arustrados::config::ProcesoInfo;
-use tp_grupal_arustrados::utils::messages::ActMsgQueryLeader;
-use tp_grupal_arustrados::admin::admin::Administrator;
 use tp_grupal_arustrados::regional_coord::coordinator::RegionalCoordinator;
+use tp_grupal_arustrados::utils::messages::ActMsgQueryLeader;
 
 fn mk_proc(id: usize, role: &str, port: u16) -> ProcesoInfo {
     ProcesoInfo {
@@ -80,10 +80,7 @@ async fn coordinator_auto_reconnects_to_new_leader() {
     // Poll hasta que el coordinador se registre en el líder
     let mut ok = false;
     for _ in 0..40 {
-        let has = cs13
-            .send(ActMsgQueryHasSubserver(301))
-            .await
-            .unwrap();
+        let has = cs13.send(ActMsgQueryHasSubserver(301)).await.unwrap();
         if has {
             ok = true;
             break;

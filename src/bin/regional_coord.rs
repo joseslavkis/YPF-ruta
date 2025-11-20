@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use actix::prelude::*;
+use std::collections::HashMap;
 use tp_grupal_arustrados::config;
 use tp_grupal_arustrados::config::ProcesoInfo;
 use tp_grupal_arustrados::regional_coord::coordinator::RegionalCoordinator;
@@ -42,7 +42,7 @@ async fn main() {
 }
 
 fn extract_info() -> (u32, String) {
-    let args : Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("Uso: cargo run --bin regional_coord <coord_id> <map_file>");
         std::process::exit(1);

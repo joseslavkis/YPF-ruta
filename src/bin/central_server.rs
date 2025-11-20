@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use actix::prelude::*;
+use std::collections::HashMap;
 use tp_grupal_arustrados::central_server::server::CentralServer;
 use tp_grupal_arustrados::config;
 use tp_grupal_arustrados::config::ProcesoInfo;

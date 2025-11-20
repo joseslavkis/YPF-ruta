@@ -1,9 +1,9 @@
 use crate::station::pump::Pump;
+use crate::utils::types::{BulkId, CentralServerClientType, OfflineBatchId, SubserverClientType};
 pub(crate) use crate::utils::types::{
     CentralCardData, CentralCompanyData, Fuel, FullCardData, LockedResource, OfflineSale,
     StationCardCache,
 };
-use crate::utils::types::{BulkId, CentralServerClientType, OfflineBatchId, SubserverClientType};
 use actix::{Addr, Message};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -25,18 +25,18 @@ pub struct MsgOfflineAck {
     pub batch_id: OfflineBatchId,
 }
 
-
 #[derive(Serialize, Deserialize, Debug)]
 pub enum StationToSubserverMsg {
     PaymentRequest(MsgPaymentRequest),
     ReportOfflineSalesBulk(MsgReportOfflineSalesBulk),
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum SubserverToStationMsg {
     PaymentResponse(MsgPaymentResponse),
     OfflineAck(MsgOfflineAck),
     NewLeader(MsgNewLeader),
+    GlobalCacheBulkUpdate(MsgGlobalCacheBulkUpdate),
 }
 
 #[derive(Message)]
@@ -75,6 +75,12 @@ pub struct ActMsgCentralForceReconnect(pub SocketAddr);
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct MsgGlobalCacheBulkUpdate {
     pub all_cards: HashMap<usize, FullCardData>,
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgGlobalCacheBulkUpdate {
+    pub msg_bulk: MsgGlobalCacheBulkUpdate,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -390,14 +396,43 @@ pub enum CentralReplicationMsg {
         cards: HashMap<usize, CentralCardData>,
         locked: HashMap<LockedResource, u32>,
     },
-    ApplyCompanyCreate { version: u64, company_id: usize, global_limit: u64 },
-    ApplyCardCreate { version: u64, card_id: usize, company_id: usize, individual_limit: u64 },
-    ApplyCompanyLimitUpdate { version: u64, company_id: usize, new_limit: u64 },
-    ApplyCardLimitUpdate { version: u64, card_id: usize, new_limit: u64 },
-    ApplyBulkSpend { version: u64, bulks: HashMap<usize, u64> },
-    ReleaseLock { version: u64, resource: LockedResource },
-    GrantLock { version: u64, resource: LockedResource, owner_admin: u32 },
-    RequestFullSnapshot { server_id: u64},
+    ApplyCompanyCreate {
+        version: u64,
+        company_id: usize,
+        global_limit: u64,
+    },
+    ApplyCardCreate {
+        version: u64,
+        card_id: usize,
+        company_id: usize,
+        individual_limit: u64,
+    },
+    ApplyCompanyLimitUpdate {
+        version: u64,
+        company_id: usize,
+        new_limit: u64,
+    },
+    ApplyCardLimitUpdate {
+        version: u64,
+        card_id: usize,
+        new_limit: u64,
+    },
+    ApplyBulkSpend {
+        version: u64,
+        bulks: HashMap<usize, u64>,
+    },
+    ReleaseLock {
+        version: u64,
+        resource: LockedResource,
+    },
+    GrantLock {
+        version: u64,
+        resource: LockedResource,
+        owner_admin: u32,
+    },
+    RequestFullSnapshot {
+        server_id: u64,
+    },
 }
 
 #[derive(Message)]
@@ -803,7 +838,10 @@ mod tests {
         let req = VehicleChargeRequest {
             card_id: 123,
             liters: 45.5,
-            fuel: Fuel { fuel_type: "diesel".into(), price_per_liter: 1.23 },
+            fuel: Fuel {
+                fuel_type: "diesel".into(),
+                price_per_liter: 1.23,
+            },
         };
         let bytes = bincode::serialize(&req).expect("serialize");
         let out: VehicleChargeRequest = bincode::deserialize(&bytes).expect("deserialize");
@@ -833,7 +871,11 @@ mod tests {
             card_id: 77,
             approved: true,
             reason: Some("OK".into()),
-            cache_data: Some(StationCardCache { soft_limit_price: 1000, hard_limit_price: 2000, last_known_global_spent: 100 }),
+            cache_data: Some(StationCardCache {
+                soft_limit_price: 1000,
+                hard_limit_price: 2000,
+                last_known_global_spent: 100,
+            }),
         };
         let bytes = bincode::serialize(&resp).unwrap();
         let resp2: MsgPaymentResponse = bincode::deserialize(&bytes).unwrap();

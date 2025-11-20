@@ -1,6 +1,12 @@
 use crate::config::ProcesoInfo;
 use crate::station::pump::Pump;
-use crate::utils::messages::{ActMsgOfflineAck, ActMsgPaymentResponse, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgPaymentRequest, MsgReportOfflineSalesBulk, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse};
+use crate::utils::messages::{
+    ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse,
+    ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored,
+    MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgPaymentRequest,
+    MsgReportOfflineSalesBulk, MsgUpdateSubserverAddr, StationListenerClientType,
+    StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse,
+};
 use crate::utils::types::{OfflineBatchId, OfflineSale, StationCardCache, SubserverClientType};
 use actix::prelude::*;
 use bincode;
@@ -68,7 +74,12 @@ impl Station {
 
             let sales_to_send = std::mem::take(&mut self.offline_buffer);
 
-            println!("[Estación {}]: Enviando BULK #{} ({} ventas).", self.id, batch_id, sales_to_send.len());
+            println!(
+                "[Estación {}]: Enviando BULK #{} ({} ventas).",
+                self.id,
+                batch_id,
+                sales_to_send.len()
+            );
 
             let msg = MsgReportOfflineSalesBulk {
                 station_id: self.id,
@@ -79,7 +90,9 @@ impl Station {
             self.pending_ack_buffer = Some((batch_id, sales_to_send));
 
             if let Some(tx) = &self.ear_tx {
-                let payload = bincode::serialize(&StationToSubserverMsg::ReportOfflineSalesBulk(msg)).unwrap();
+                let payload =
+                    bincode::serialize(&StationToSubserverMsg::ReportOfflineSalesBulk(msg))
+                        .unwrap();
                 let _ = tx.try_send(payload);
             }
         }
@@ -97,14 +110,19 @@ impl Actor for Station {
             let pump_addr = Pump::new(i, ctx.address().clone()).start();
             self.pump_addrs.push(pump_addr);
         }
-        println!("[Estación {}] (Cerebro): {} Surtidores creados.", self.id, NUM_PUMPS);
+        println!(
+            "[Estación {}] (Cerebro): {} Surtidores creados.",
+            self.id, NUM_PUMPS
+        );
 
         let (tx, rx) = mpsc::channel(100);
         self.ear_tx = Some(tx);
         let self_addr = ctx.address();
         let subserver_addr_clone = self.subserver_addr.clone();
         let station_id = self.id;
-        actix::spawn(async move { launch_station_ear(station_id, self_addr, subserver_addr_clone, rx).await; });
+        actix::spawn(async move {
+            launch_station_ear(station_id, self_addr, subserver_addr_clone, rx).await;
+        });
 
         let station_id_clone = self.id;
         let listen_addr = self.listen_addr;
@@ -461,6 +479,9 @@ async fn launch_station_ear(
                                                 }
                                             }
                                         }
+                                        Ok(SubserverToStationMsg::GlobalCacheBulkUpdate(msg_bulk)) => {
+                                            cerebro_addr.do_send(ActMsgGlobalCacheBulkUpdate{ msg_bulk })
+                                        }
                                         Err(e) => {
                                             println!("[Estación {} Oreja]: Mensaje desconocido recibido (Error: {}).", station_id, e);
                                         }
@@ -501,21 +522,32 @@ impl Handler<MsgAskForSale> for Station {
         );
 
         if !self.is_online {
-            println!("[Estación {}]: OFFLINE. Consultando caché local para tarjeta {}.", self.id, msg.card_id);
+            println!(
+                "[Estación {}]: OFFLINE. Consultando caché local para tarjeta {}.",
+                self.id, msg.card_id
+            );
 
             let approved = if let Some(cache) = self.card_cache.get(&msg.card_id) {
                 let estimated_spent = cache.last_known_global_spent + msg.amount_price;
 
                 if estimated_spent > cache.soft_limit_price {
-                    println!("[Estación {}]: RECHAZADA Offline. Supera Soft Limit ({} > {}).",
-                             self.id, estimated_spent, cache.soft_limit_price);
+                    println!(
+                        "[Estación {}]: RECHAZADA Offline. Supera Soft Limit ({} > {}).",
+                        self.id, estimated_spent, cache.soft_limit_price
+                    );
                     false
                 } else {
-                    println!("[Estación {}]: APROBADA Offline (En caché y dentro de límites).", self.id);
+                    println!(
+                        "[Estación {}]: APROBADA Offline (En caché y dentro de límites).",
+                        self.id
+                    );
                     true
                 }
             } else {
-                println!("[Estación {}]: APROBADA Offline (No en caché - Blind Approval).", self.id);
+                println!(
+                    "[Estación {}]: APROBADA Offline (No en caché - Blind Approval).",
+                    self.id
+                );
                 true
             };
 
@@ -536,8 +568,10 @@ impl Handler<MsgAskForSale> for Station {
 
                 if let Some(cache) = self.card_cache.get_mut(&msg.card_id) {
                     cache.last_known_global_spent += msg.amount_price;
-                    println!("[Estación {}]: Caché local actualizada offline. Nuevo gasto conocido: {}",
-                             self.id, cache.last_known_global_spent);
+                    println!(
+                        "[Estación {}]: Caché local actualizada offline. Nuevo gasto conocido: {}",
+                        self.id, cache.last_known_global_spent
+                    );
                 }
             }
 
@@ -611,8 +645,10 @@ impl Handler<ActMsgPaymentResponse> for Station {
 
         if let Some(updated_cache) = response.cache_data {
             self.card_cache.insert(response.card_id, updated_cache);
-            println!("[Estación {}]: Caché refrescada para tarjeta {} tras venta online.",
-                     self.id, response.card_id);
+            println!(
+                "[Estación {}]: Caché refrescada para tarjeta {} tras venta online.",
+                self.id, response.card_id
+            );
         }
 
         if let Some(pump_addr) = self.pending_requests.remove(&response.transaction_id) {
@@ -633,11 +669,18 @@ impl Handler<MsgConnectionLost> for Station {
     type Result = ();
     fn handle(&mut self, _msg: MsgConnectionLost, _ctx: &mut Context<Self>) -> Self::Result {
         if self.is_online {
-            println!("[Estación {}]: Conexión perdida. Pasando a Offline.", self.id);
+            println!(
+                "[Estación {}]: Conexión perdida. Pasando a Offline.",
+                self.id
+            );
             self.is_online = false;
 
             if let Some((_, sales)) = self.pending_ack_buffer.take() {
-                println!("[Estación {}]: Restaurando {} ventas no confirmadas.", self.id, sales.len());
+                println!(
+                    "[Estación {}]: Restaurando {} ventas no confirmadas.",
+                    self.id,
+                    sales.len()
+                );
                 self.offline_buffer.splice(0..0, sales);
             }
         }
@@ -648,7 +691,10 @@ impl Handler<MsgConnectionRestored> for Station {
     fn handle(&mut self, _msg: MsgConnectionRestored, _ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_online {
             self.is_online = true;
-            println!("[Estación {}]: Conexión restaurada. Intentando sincronizar...", self.id);
+            println!(
+                "[Estación {}]: Conexión restaurada. Intentando sincronizar...",
+                self.id
+            );
             self.try_send_pending_batch();
         }
     }
@@ -660,11 +706,35 @@ impl Handler<ActMsgOfflineAck> for Station {
         let ack = msg.0;
         if let Some((pending_id, _)) = &self.pending_ack_buffer {
             if *pending_id == ack.batch_id {
-                println!("[Estación {}]: ACK recibido para Lote #{}. Vaciado confirmado.", self.id, ack.batch_id);
+                println!(
+                    "[Estación {}]: ACK recibido para Lote #{}. Vaciado confirmado.",
+                    self.id, ack.batch_id
+                );
                 self.pending_ack_buffer = None;
 
                 self.try_send_pending_batch();
             }
+        }
+    }
+}
+
+impl Handler<ActMsgGlobalCacheBulkUpdate> for Station {
+    type Result = ();
+    fn handle(
+        &mut self,
+        msg: ActMsgGlobalCacheBulkUpdate,
+        _ctx: &mut Context<Self>,
+    ) -> Self::Result {
+        let bulk = msg.msg_bulk;
+
+        for (card_id, new_data) in bulk.all_cards {
+            let station_data = StationCardCache {
+                last_known_global_spent: new_data.last_known_global_spent,
+                soft_limit_price: new_data.soft_limit_price,
+                hard_limit_price: new_data.hard_limit_price,
+            };
+
+            self.card_cache.insert(card_id, station_data);
         }
     }
 }
@@ -757,9 +827,23 @@ mod tests {
         assert_eq!(snap.pumps, NUM_PUMPS);
         // Creamos un Pump independiente receptor de la decisión
         let pump_addr = Pump::new(999, addr.clone()).start();
-        pump_addr.do_send(ActMsgProcessVehicleRequest { request: VehicleChargeRequest { card_id: 1, liters: 1.0, fuel: crate::utils::types::Fuel { fuel_type: "Test".into(), price_per_liter: 10.0 } }, sender: tokio::sync::oneshot::channel().0 });
+        pump_addr.do_send(ActMsgProcessVehicleRequest {
+            request: VehicleChargeRequest {
+                card_id: 1,
+                liters: 1.0,
+                fuel: crate::utils::types::Fuel {
+                    fuel_type: "Test".into(),
+                    price_per_liter: 10.0,
+                },
+            },
+            sender: tokio::sync::oneshot::channel().0,
+        });
         // Directamente pedir venta
-        addr.do_send(MsgAskForSale { card_id: 1, amount_price: 10, pump_addr: pump_addr.clone() });
+        addr.do_send(MsgAskForSale {
+            card_id: 1,
+            amount_price: 10,
+            pump_addr: pump_addr.clone(),
+        });
         // No hay canal para confirmar; verificamos que siga offline y no haya pending
         tokio::time::sleep(Duration::from_millis(20)).await;
         let snap2 = addr.send(GetSnapshot).await.unwrap();
@@ -776,14 +860,24 @@ mod tests {
         // Crear pump ficticio
         let pump_addr = Pump::new(5, addr.clone()).start();
         // Enviar MsgAskForSale que en ONLINE genera pending (aunque no se enviará realmente al subservidor por canal vacío)
-        addr.do_send(MsgAskForSale { card_id: 2, amount_price: 20, pump_addr: pump_addr.clone() });
+        addr.do_send(MsgAskForSale {
+            card_id: 2,
+            amount_price: 20,
+            pump_addr: pump_addr.clone(),
+        });
         tokio::time::sleep(Duration::from_millis(20)).await;
         let snap1 = addr.send(GetSnapshot).await.unwrap();
         assert_eq!(snap1.pending, 1);
         // Insertar manualmente una entrada pending para simular transaction id 0
         // (Simplificación: la lógica de incremento t_id puede depender de carrera)
         // No tenemos acceso directo, así que enviamos PaymentResponse si hubiera 0.
-        addr.do_send(ActMsgPaymentResponse(MsgPaymentResponse { card_id: 2, transaction_id: 0, approved: true, reason: None, cache_data: None }));
+        addr.do_send(ActMsgPaymentResponse(MsgPaymentResponse {
+            card_id: 2,
+            transaction_id: 0,
+            approved: true,
+            reason: None,
+            cache_data: None,
+        }));
         tokio::time::sleep(Duration::from_millis(20)).await;
         let snap2 = addr.send(GetSnapshot).await.unwrap();
         assert_eq!(snap2.pending, 0);

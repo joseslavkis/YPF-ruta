@@ -12,7 +12,9 @@ use tokio::sync::oneshot;
 #[derive(Debug)]
 pub enum SurtidorState {
     Idle,
-    Busy { sender: oneshot::Sender<VehicleChargeResponse> },
+    Busy {
+        sender: oneshot::Sender<VehicleChargeResponse>,
+    },
 }
 
 /// Actor que representa un surtidor individual dentro de una estación.
@@ -44,7 +46,9 @@ impl Pump {
                 self.id, next_msg.request.card_id
             );
 
-            self.state = SurtidorState::Busy { sender: next_msg.sender };
+            self.state = SurtidorState::Busy {
+                sender: next_msg.sender,
+            };
 
             self.station_actor.do_send(MsgAskForSale {
                 card_id: next_msg.request.card_id,
@@ -83,7 +87,11 @@ impl Handler<ActMsgProcessVehicleRequest> for Pump {
 
     /// Maneja una nueva solicitud de carga de vehículo.
     /// Si está `Idle` la atiende de inmediato; si está `Busy` la encola.
-    fn handle(&mut self, msg: ActMsgProcessVehicleRequest, ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(
+        &mut self,
+        msg: ActMsgProcessVehicleRequest,
+        ctx: &mut Context<Self>,
+    ) -> Self::Result {
         println!(
             "[Surtidor {}]: Vehículo (TCP) con tarjeta {} solicita {} litros de {}",
             self.id, msg.request.card_id, msg.request.liters, msg.request.fuel.fuel_type
@@ -117,23 +125,38 @@ impl Handler<MsgFinalDecision> for Pump {
     fn handle(&mut self, msg: MsgFinalDecision, ctx: &mut Context<Self>) -> Self::Result {
         let (sender, response) = match std::mem::replace(&mut self.state, SurtidorState::Idle) {
             SurtidorState::Busy { sender } => {
-                let response = VehicleChargeResponse { approved: msg.approved, reason: msg.reason };
+                let response = VehicleChargeResponse {
+                    approved: msg.approved,
+                    reason: msg.reason,
+                };
                 if response.approved {
-                    println!("[Surtidor {}]: Venta APROBADA. Respondiendo a tarea de red...", self.id);
+                    println!(
+                        "[Surtidor {}]: Venta APROBADA. Respondiendo a tarea de red...",
+                        self.id
+                    );
                 } else {
-                    println!("[Surtidor {}]: Venta RECHAZADA. Respondiendo a tarea de red...", self.id);
+                    println!(
+                        "[Surtidor {}]: Venta RECHAZADA. Respondiendo a tarea de red...",
+                        self.id
+                    );
                 }
                 (Some(sender), Some(response))
             }
             SurtidorState::Idle => {
-                println!("[Surtidor {}]: Recibida MsgFinalDecision en estado Idle (ignorando).", self.id);
+                println!(
+                    "[Surtidor {}]: Recibida MsgFinalDecision en estado Idle (ignorando).",
+                    self.id
+                );
                 (None, None)
             }
         };
 
         if let (Some(sender), Some(response)) = (sender, response) {
             if sender.send(response).is_err() {
-                println!("[Surtidor {}]: Error: Tarea de red (Vehículo) dejó de esperar la respuesta.", self.id);
+                println!(
+                    "[Surtidor {}]: Error: Tarea de red (Vehículo) dejó de esperar la respuesta.",
+                    self.id
+                );
             }
         }
 
@@ -144,12 +167,12 @@ impl Handler<MsgFinalDecision> for Pump {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::station::station::Station;
     use crate::config::ProcesoInfo;
+    use crate::station::station::Station;
     use crate::utils::messages::VehicleChargeRequest;
+    use std::collections::HashMap;
     use std::net::{Ipv4Addr, SocketAddr};
     use tokio::sync::oneshot;
-    use std::collections::HashMap;
 
     #[derive(Message)]
     #[rtype(result = "PumpStatus")]
@@ -164,7 +187,10 @@ mod tests {
     impl Handler<GetPumpStatus> for Pump {
         type Result = MessageResult<GetPumpStatus>;
         fn handle(&mut self, _msg: GetPumpStatus, _ctx: &mut Context<Self>) -> Self::Result {
-            MessageResult(PumpStatus { idle: self.is_idle(), queue_len: self.queue_len() })
+            MessageResult(PumpStatus {
+                idle: self.is_idle(),
+                queue_len: self.queue_len(),
+            })
         }
     }
 
@@ -190,8 +216,18 @@ mod tests {
         let pump_addr = Pump::new(0, station.clone()).start();
 
         let (tx, rx) = oneshot::channel();
-        let req = VehicleChargeRequest { card_id: 10, liters: 5.0, fuel: crate::utils::types::Fuel { fuel_type: "Diesel".into(), price_per_liter: 100.0 } };
-        pump_addr.do_send(ActMsgProcessVehicleRequest { request: req, sender: tx });
+        let req = VehicleChargeRequest {
+            card_id: 10,
+            liters: 5.0,
+            fuel: crate::utils::types::Fuel {
+                fuel_type: "Diesel".into(),
+                price_per_liter: 100.0,
+            },
+        };
+        pump_addr.do_send(ActMsgProcessVehicleRequest {
+            request: req,
+            sender: tx,
+        });
 
         let resp = rx.await.expect("vehicle response");
         assert!(resp.approved);
@@ -205,13 +241,33 @@ mod tests {
 
         let (tx1, rx1) = oneshot::channel();
         let (tx2, rx2) = oneshot::channel();
-        let req1 = VehicleChargeRequest { card_id: 11, liters: 3.0, fuel: crate::utils::types::Fuel { fuel_type: "Regular".into(), price_per_liter: 90.0 } };
-        let req2 = VehicleChargeRequest { card_id: 12, liters: 4.0, fuel: crate::utils::types::Fuel { fuel_type: "Premium".into(), price_per_liter: 120.0 } };
+        let req1 = VehicleChargeRequest {
+            card_id: 11,
+            liters: 3.0,
+            fuel: crate::utils::types::Fuel {
+                fuel_type: "Regular".into(),
+                price_per_liter: 90.0,
+            },
+        };
+        let req2 = VehicleChargeRequest {
+            card_id: 12,
+            liters: 4.0,
+            fuel: crate::utils::types::Fuel {
+                fuel_type: "Premium".into(),
+                price_per_liter: 120.0,
+            },
+        };
 
         // Primera solicitud: pone el surtidor en ocupado
-        pump_addr.do_send(ActMsgProcessVehicleRequest { request: req1, sender: tx1 });
+        pump_addr.do_send(ActMsgProcessVehicleRequest {
+            request: req1,
+            sender: tx1,
+        });
         // Segunda solicitud llega mientras está ocupado, debe encolarse y procesarse después de que la primera termine
-        pump_addr.do_send(ActMsgProcessVehicleRequest { request: req2, sender: tx2 });
+        pump_addr.do_send(ActMsgProcessVehicleRequest {
+            request: req2,
+            sender: tx2,
+        });
 
         // Verificación explícita de orden: registramos qué respuesta llega primero
         let (ord_tx, mut ord_rx) = tokio::sync::mpsc::channel(2);
@@ -242,9 +298,15 @@ mod tests {
         let station = make_station();
         let pump_addr = Pump::new(0, station).start();
         // Enviar decisión final sin haber una solicitud en curso
-        pump_addr.do_send(MsgFinalDecision { approved: true, reason: None });
+        pump_addr.do_send(MsgFinalDecision {
+            approved: true,
+            reason: None,
+        });
         // Consultar estado
-        let status = pump_addr.send(GetPumpStatus).await.expect("status response");
+        let status = pump_addr
+            .send(GetPumpStatus)
+            .await
+            .expect("status response");
         assert!(status.idle);
         assert_eq!(status.queue_len, 0);
     }
