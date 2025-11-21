@@ -1,15 +1,10 @@
+use std::cmp::min;
 use crate::config::ProcesoInfo;
 use crate::station::offline_storage::{
-    MsgAppendSale, MsgClearAll, MsgGetAllAndClear, OfflineStorage,
+    MsgAppendSale, OfflineStorage,
 };
 use crate::station::pump::Pump;
-use crate::utils::messages::{
-    ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse,
-    ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored,
-    MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgPaymentRequest,
-    MsgReportOfflineSalesBulk, MsgUpdateSubserverAddr, StationListenerClientType,
-    StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse,
-};
+use crate::utils::messages::{ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgLoadAll, MsgPaymentRequest, MsgReportOfflineSalesBulk, MsgUpdateStorage, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse};
 use crate::utils::types::{OfflineBatchId, OfflineSale, StationCardCache, SubserverClientType};
 use actix::dev::ResponseActFuture;
 use actix::prelude::*;
@@ -98,10 +93,17 @@ impl Station {
             self.pending_ack_buffer = Some((batch_id, sales_to_send));
 
             if let Some(tx) = &self.ear_tx {
-                let payload =
-                    bincode::serialize(&StationToSubserverMsg::ReportOfflineSalesBulk(msg))
-                        .unwrap();
-                let _ = tx.try_send(payload);
+                match bincode::serialize(&StationToSubserverMsg::ReportOfflineSalesBulk(msg)) {
+                    Ok(payload) => {
+                        let _ = tx.try_send(payload);
+                    }
+                    Err(e) => {
+                        println!("[Estación {}]: Error serializando BULK offline: {}", self.id, e);
+                        if let Some((_, ventas)) = self.pending_ack_buffer.take() {
+                            self.offline_buffer.splice(0..0, ventas);
+                        }
+                    }
+                }
             }
         }
     }
@@ -118,10 +120,21 @@ impl Actor for Station {
             let pump_addr = Pump::new(i, ctx.address().clone()).start();
             self.pump_addrs.push(pump_addr);
         }
-        println!(
-            "[Estación {}] (Cerebro): {} Surtidores creados.",
-            self.id, NUM_PUMPS
-        );
+
+        let storage = self.offline_storage.clone();
+        println!("[Estación {}] Recuperando ventas persistidas...", self.id);
+
+        storage.send(MsgLoadAll)
+            .into_actor(self)
+            .map(|res, act, _ctx| {
+                if let Ok(sales) = res {
+                    if !sales.is_empty() {
+                        println!("[Estación {}] Recuperadas {} ventas del disco.", act.id, sales.len());
+                        act.offline_buffer.extend(sales);
+                    }
+                }
+            })
+            .wait(ctx);
 
         let (tx, rx) = mpsc::channel(100);
         self.ear_tx = Some(tx);
@@ -398,6 +411,10 @@ async fn launch_station_ear(
     subserver_addr: Arc<TokioRwLock<SocketAddr>>,
     mut receiver: Receiver<Vec<u8>>,
 ) {
+    let initial_delay = Duration::from_secs(1);
+    let max_delay = Duration::from_secs(60);
+    let mut current_delay = initial_delay;
+
     loop {
         let current_addr = *subserver_addr.read().await;
         println!(
@@ -408,31 +425,31 @@ async fn launch_station_ear(
         match TcpStream::connect(current_addr).await {
             Ok(stream) => {
                 println!("[Estación {} Oreja]: Conectado.", station_id);
+
+                current_delay = initial_delay;
+
                 let (mut reader, mut writer) = stream.into_split();
 
                 let handshake = MsgHandshakeSubserver {
                     client_type: SubserverClientType::Station,
                     id: station_id,
                 };
-                if let Ok(payload) = bincode::serialize(&handshake) {
+
+                let handshake_success = if let Ok(payload) = bincode::serialize(&handshake) {
                     let len = payload.len() as u32;
-                    if writer.write_u32(len).await.is_err()
-                        || writer.write_all(&payload).await.is_err()
-                    {
-                        println!(
-                            "[Estación {} Oreja]: Error al enviar Handshake.",
-                            station_id
-                        );
-                        break;
+                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
+                        println!("[Estación {} Oreja]: Error al enviar Handshake.", station_id);
+                        false
+                    } else {
+                        true
                     }
                 } else {
-                    println!(
-                        "[Estación {} Oreja]: Error al serializar Handshake.",
-                        station_id
-                    );
-                    break;
-                }
-                cerebro_addr.do_send(MsgConnectionRestored);
+                    println!("[Estación {} Oreja]: Error al serializar Handshake.", station_id);
+                    false
+                };
+
+                if handshake_success {
+                    cerebro_addr.do_send(MsgConnectionRestored);
 
                 loop {
                     tokio::select! {
@@ -466,42 +483,39 @@ async fn launch_station_ear(
                                                 station_id, new_leader.new_leader_id, new_leader.new_leader_addr
                                             );
 
-                                            match new_leader.new_leader_addr.parse::<SocketAddr>() {
-                                                Ok(new_addr) => {
-                                                    println!(
-                                                        "[Estación {} Oreja]: Reconectando al nuevo líder en {}...",
-                                                        station_id, new_addr
-                                                    );
+                                                match new_leader.new_leader_addr.parse::<SocketAddr>() {
+                                                    Ok(new_addr) => {
+                                                        println!(
+                                                            "[Estación {} Oreja]: Reconectando al nuevo líder en {}...",
+                                                            station_id, new_addr
+                                                        );
+                                                        *subserver_addr.write().await = new_addr;
+                                                        cerebro_addr.do_send(MsgUpdateSubserverAddr { new_addr });
 
-                                                    *subserver_addr.write().await = new_addr;
-
-                                                    cerebro_addr.do_send(MsgUpdateSubserverAddr { new_addr });
-
-                                                    break;
-                                                }
-                                                Err(e) => {
-                                                    println!(
-                                                        "[Estación {} Oreja]: Error al parsear dirección del nuevo líder: {}",
-                                                        station_id, e
-                                                    );
+                                                        current_delay = initial_delay;
+                                                        break;
+                                                    }
+                                                    Err(e) => {
+                                                        println!("[Estación {} Oreja]: Error al parsear dirección: {}", station_id, e);
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Ok(SubserverToStationMsg::GlobalCacheBulkUpdate(msg_bulk)) => {
-                                            cerebro_addr.do_send(ActMsgGlobalCacheBulkUpdate{ msg_bulk })
-                                        }
-                                        Err(e) => {
-                                            println!("[Estación {} Oreja]: Mensaje desconocido recibido (Error: {}).", station_id, e);
+                                            Ok(SubserverToStationMsg::GlobalCacheBulkUpdate(msg_bulk)) => {
+                                                cerebro_addr.do_send(ActMsgGlobalCacheBulkUpdate{ msg_bulk })
+                                            }
+                                            Err(e) => {
+                                                println!("[Estación {} Oreja]: Mensaje desconocido (Error: {}).", station_id, e);
+                                            }
                                         }
                                     }
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                                    println!("[Estación {} Oreja]: Subservidor cerró la conexión.", station_id);
-                                    break;
-                                }
-                                Err(e) => {
-                                    println!("[Estación {} Oreja]: Error de red: {}.", station_id, e);
-                                    break;
+                                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                                        println!("[Estación {} Oreja]: Subservidor cerró la conexión.", station_id);
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        println!("[Estación {} Oreja]: Error de red: {}.", station_id, e);
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -510,13 +524,18 @@ async fn launch_station_ear(
             }
             Err(e) => {
                 println!(
-                    "[Estación {} Oreja]: Error al conectar: {}. Reintentando en 5s...",
+                    "[Estación {} Oreja]: Error al conectar: {}.",
                     station_id, e
                 );
             }
         }
+
         cerebro_addr.do_send(MsgConnectionLost);
-        sleep(Duration::from_secs(5)).await;
+
+        println!("[Estación {} Oreja]: Reintentando en {:?}...", station_id, current_delay);
+        sleep(current_delay).await;
+
+        current_delay = min(current_delay * 2, max_delay);
     }
 }
 
@@ -697,43 +716,12 @@ impl Handler<MsgConnectionLost> for Station {
     }
 }
 impl Handler<MsgConnectionRestored> for Station {
-    type Result = ResponseActFuture<Self, ()>;
+    type Result = ();
     fn handle(&mut self, _msg: MsgConnectionRestored, _ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_online {
             self.is_online = true;
-            println!(
-                "[Estación {}]: Conexión restaurada. Cargando ventas offline persistidas...",
-                self.id
-            );
-
-            let storage_addr = self.offline_storage.clone();
-
-            Box::pin(
-                storage_addr.send(MsgGetAllAndClear).into_actor(self).map(
-                    |res, act, _ctx| match res {
-                        Ok(stored_sales) => {
-                            if !stored_sales.is_empty() {
-                                println!(
-                                    "[Estación {}]: Cargadas {} ventas offline desde JSON.",
-                                    act.id,
-                                    stored_sales.len()
-                                );
-                                act.offline_buffer.extend(stored_sales);
-                            }
-                            act.try_send_pending_batch();
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "[Estación {}]: Error al cargar ventas offline: {}",
-                                act.id, e
-                            );
-                            act.try_send_pending_batch();
-                        }
-                    },
-                ),
-            )
-        } else {
-            Box::pin(actix::fut::ready(()))
+            println!("[Estación {}]: Conexión restaurada.", self.id);
+            self.try_send_pending_batch();
         }
     }
 }
@@ -744,20 +732,17 @@ impl Handler<ActMsgOfflineAck> for Station {
         let ack = msg.0;
         if let Some((pending_id, _)) = &self.pending_ack_buffer {
             if *pending_id == ack.batch_id {
-                println!(
-                    "[Estación {}]: ACK recibido para Lote #{}. Vaciado confirmado.",
-                    self.id, ack.batch_id
-                );
+                println!("[Estación {}]: ACK recibido Lote #{}. Limpiando disco...", self.id, ack.batch_id);
                 self.pending_ack_buffer = None;
-
-                self.offline_storage.do_send(MsgClearAll);
+                self.offline_storage.do_send(MsgUpdateStorage {
+                    sales: self.offline_buffer.clone()//mandamos esto por si ya teniamos offline sales
+                });
 
                 self.try_send_pending_batch();
             }
         }
     }
 }
-
 impl Handler<ActMsgGlobalCacheBulkUpdate> for Station {
     type Result = ();
     fn handle(

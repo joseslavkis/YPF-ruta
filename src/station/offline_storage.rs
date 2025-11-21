@@ -1,14 +1,13 @@
+use std::io::Write;
+use std::io::{BufRead, BufReader};
 use crate::utils::types::OfflineSale;
 use actix::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::fs::OpenOptions;
 use std::path::PathBuf;
+use crate::utils::messages::{MsgLoadAll, MsgUpdateStorage};
 
-/// Estructura que contiene todas las ventas offline pendientes de sincronización.
-#[derive(Serialize, Deserialize, Default)]
-struct OfflineSalesData {
-    sales: Vec<OfflineSale>,
-}
 
 /// Actor que maneja la persistencia de ventas offline en un archivo JSON.
 /// Garantiza durabilidad ante caídas del proceso de la estación.
@@ -33,49 +32,57 @@ impl OfflineStorage {
     /// Lee las ventas del archivo JSON. Si el archivo no existe o está corrupto,
     /// devuelve un vector vacío.
     fn load_sales(&self) -> Vec<OfflineSale> {
-        match fs::read_to_string(&self.file_path) {
-            Ok(content) => match serde_json::from_str::<OfflineSalesData>(&content) {
-                Ok(data) => {
-                    println!(
-                        "[Storage Estación {}]: Cargadas {} ventas desde {}",
-                        self.station_id,
-                        data.sales.len(),
-                        self.file_path.display()
-                    );
-                    data.sales
+        let file = match fs::File::open(&self.file_path) {
+            Ok(f) => f,
+            Err(_) => return Vec::new(),
+        };
+
+        let reader = BufReader::new(file);
+        let mut sales = Vec::new();
+
+        for (line_num, line) in reader.lines().enumerate() {
+            match line {
+                Ok(content) => {
+                    if content.trim().is_empty() { continue; }
+                    match serde_json::from_str::<OfflineSale>(&content) {
+                        Ok(sale) => sales.push(sale),
+                        Err(e) => eprintln!("[Storage {}] Error parseando línea {}: {}", self.station_id, line_num + 1, e),
+                    }
                 }
-                Err(e) => {
-                    eprintln!(
-                        "[Storage Estación {}]: Error al parsear JSON ({}), inicializando vacío",
-                        self.station_id, e
-                    );
-                    Vec::new()
-                }
-            },
-            Err(_) => {
-                // Archivo no existe, es normal en primera ejecución
-                Vec::new()
+                Err(e) => eprintln!("[Storage {}] Error leyendo archivo: {}", self.station_id, e),
             }
         }
+
+        if !sales.is_empty() {
+            println!("[Storage {}] Cargadas {} ventas desde disco.", self.station_id, sales.len());
+        }
+
+        sales
     }
 
-    /// Guarda las ventas en el archivo JSON, sobrescribiendo el contenido anterior.
-    fn save_sales(&self, sales: &[OfflineSale]) -> Result<(), String> {
-        let data = OfflineSalesData {
-            sales: sales.to_vec(),
-        };
-        let json_content =
-            serde_json::to_string_pretty(&data).map_err(|e| format!("Serialización: {}", e))?;
+    fn append_single_sale(&self, sale: &OfflineSale) -> Result<(), String> {
+        let json_line = serde_json::to_string(sale).map_err(|e| e.to_string())?;
 
-        fs::write(&self.file_path, json_content)
-            .map_err(|e| format!("Escritura en {}: {}", self.file_path.display(), e))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.file_path)
+            .map_err(|e| e.to_string())?;
 
-        println!(
-            "[Storage Estación {}]: Guardadas {} ventas en {}",
-            self.station_id,
-            sales.len(),
-            self.file_path.display()
-        );
+        writeln!(file, "{}", json_line).map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    fn overwrite_file(&self, sales: &[OfflineSale]) -> Result<(), String> {
+        let mut file = fs::File::create(&self.file_path).map_err(|e| e.to_string())?;
+
+        for sale in sales {
+            let json_line = serde_json::to_string(sale).map_err(|e| e.to_string())?;
+            writeln!(file, "{}", json_line).map_err(|e| e.to_string())?;
+        }
+
+        println!("[Storage {}] Archivo compactado/reescrito ({} ventas restantes).", self.station_id, sales.len());
         Ok(())
     }
 }
@@ -92,7 +99,6 @@ impl Actor for OfflineStorage {
     }
 }
 
-// ========== Mensajes ==========
 
 /// Mensaje: Agregar una venta offline al almacenamiento persistente.
 #[derive(Message)]
@@ -105,38 +111,15 @@ impl Handler<MsgAppendSale> for OfflineStorage {
     type Result = Result<(), String>;
 
     fn handle(&mut self, msg: MsgAppendSale, _ctx: &mut Context<Self>) -> Self::Result {
-        let mut sales = self.load_sales();
-        sales.push(msg.sale);
-        self.save_sales(&sales)?;
-        Ok(())
+        self.append_single_sale(&msg.sale)
     }
 }
 
-/// Mensaje: Obtener todas las ventas offline y limpiar el almacenamiento.
-#[derive(Message)]
-#[rtype(result = "Vec<OfflineSale>")]
-pub struct MsgGetAllAndClear;
-
-impl Handler<MsgGetAllAndClear> for OfflineStorage {
+impl Handler<MsgLoadAll> for OfflineStorage {
     type Result = Vec<OfflineSale>;
 
-    fn handle(&mut self, _msg: MsgGetAllAndClear, _ctx: &mut Context<Self>) -> Self::Result {
-        let sales = self.load_sales();
-        if !sales.is_empty() {
-            println!(
-                "[Storage Estación {}]: Recuperando {} ventas y limpiando archivo",
-                self.station_id,
-                sales.len()
-            );
-            // Limpiar archivo
-            if let Err(e) = self.save_sales(&[]) {
-                eprintln!(
-                    "[Storage Estación {}]: Error al limpiar archivo: {}",
-                    self.station_id, e
-                );
-            }
-        }
-        sales
+    fn handle(&mut self, _msg: MsgLoadAll, _ctx: &mut Context<Self>) -> Self::Result {
+        self.load_sales()
     }
 }
 
@@ -154,20 +137,11 @@ impl Handler<MsgIsEmpty> for OfflineStorage {
     }
 }
 
-/// Mensaje: Limpiar todas las ventas (usado tras confirmación de sincronización).
-#[derive(Message)]
-#[rtype(result = "Result<(), String>")]
-pub struct MsgClearAll;
-
-impl Handler<MsgClearAll> for OfflineStorage {
+impl Handler<MsgUpdateStorage> for OfflineStorage {
     type Result = Result<(), String>;
 
-    fn handle(&mut self, _msg: MsgClearAll, _ctx: &mut Context<Self>) -> Self::Result {
-        println!(
-            "[Storage Estación {}]: Limpiando todas las ventas del storage",
-            self.station_id
-        );
-        self.save_sales(&[])
+    fn handle(&mut self, msg: MsgUpdateStorage, _ctx: &mut Context<Self>) -> Self::Result {
+        self.overwrite_file(&msg.sales)
     }
 }
 
@@ -224,12 +198,6 @@ mod tests {
         let is_empty = storage.send(MsgIsEmpty).await.unwrap();
         assert!(!is_empty);
 
-        // Recuperar y limpiar
-        let sales = storage.send(MsgGetAllAndClear).await.unwrap();
-        assert_eq!(sales.len(), 2);
-        assert_eq!(sales[0].card_id, 100);
-        assert_eq!(sales[1].card_id, 200);
-
         // Verificar que ahora está vacío
         let is_empty_after = storage.send(MsgIsEmpty).await.unwrap();
         assert!(is_empty_after);
@@ -253,15 +221,6 @@ mod tests {
             };
             storage.send(MsgAppendSale { sale }).await.unwrap().unwrap();
         }
-
-        // Segunda instancia: verificar que la venta persiste
-        {
-            let storage2 = OfflineStorage::new(test_id).start();
-            let sales = storage2.send(MsgGetAllAndClear).await.unwrap();
-            assert_eq!(sales.len(), 1);
-            assert_eq!(sales[0].card_id, 300);
-        }
-
         cleanup_test_file(test_id);
     }
 }

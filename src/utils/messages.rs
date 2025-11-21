@@ -210,6 +210,23 @@ pub struct ActMsgSubserverDisconnected {
     pub subserver_id: u32,
 }
 
+#[derive(Message)]
+#[rtype(result = "Result<(), String>")]
+pub struct MsgAppendSale {
+    pub sale: OfflineSale,
+}
+
+#[derive(Message)]
+#[rtype(result = "Vec<OfflineSale>")]
+pub struct MsgLoadAll;
+
+
+#[derive(Message)]
+#[rtype(result = "Result<(), String>")]
+pub struct MsgUpdateStorage {
+    pub sales: Vec<OfflineSale>,
+}
+
 // Cerebro (CentralServer) --> Oreja (SubserverConnection)
 #[derive(Message)]
 #[rtype(result = "()")]
