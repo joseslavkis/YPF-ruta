@@ -1144,21 +1144,17 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                 }
             }
             CentralToSubserverMsg::GlobalCacheUpdate(u) => {
-                let old_spent = self
+                let metric_before = self
                     .card_cache
                     .get(&u.card_id)
-                    .map(|c| c.last_known_global_spent) // Usamos el campo que tienes
+                    .map(|c| c.last_known_global_spent + c.hard_limit_price)
                     .unwrap_or(0);
 
-                let new_spent = u.data.last_known_global_spent; // Este es tu campo actual
-
-                let delta = new_spent.saturating_sub(old_spent);
-
+                let metric_after = u.data.last_known_global_spent + u.data.hard_limit_price;
+                let delta = metric_after.abs_diff(metric_before);
                 self.card_cache.insert(u.card_id, u.data);
-                println!(
-                    "[Coord {}] Cache actualizada para tarjeta {}",
-                    self.id, u.card_id
-                );
+
+                println!("[Coord {}] Cache actualizada para tarjeta {}. Delta: {}", self.id, u.card_id, delta);
 
                 self.station_broadcast_accumulator += delta as usize;
 
@@ -1167,10 +1163,38 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                 }
             }
             CentralToSubserverMsg::GlobalCacheBulkUpdate(u) => {
-                self.card_cache = u.all_cards.clone();
+                println!("[Coord {}] Recibido Bulk Update del Central.", self.id);
 
-                self.update_stations_cache();
-                println!("[Coord {}] Cache global actualizada con bulk.", self.id);
+                let metric_before: u64 = self.card_cache.values()
+                    .map(|c| c.last_known_global_spent + c.hard_limit_price)
+                    .sum();
+
+                let mut fresh_cache = u.all_cards;
+
+                for (card_id, local_spent) in &self.unreported_spent {
+                    if let Some(card_data) = fresh_cache.get_mut(card_id) {
+                        card_data.last_known_global_spent += local_spent;
+                    }
+                }
+
+                let metric_after: u64 = fresh_cache.values()
+                    .map(|c| c.last_known_global_spent + c.hard_limit_price)
+                    .sum();
+
+                self.card_cache = fresh_cache;
+
+                let delta = metric_after.abs_diff(metric_before);
+                self.station_broadcast_accumulator += delta as usize;
+
+                println!("[Coord {}] Bulk procesado. Delta: {}. Acumulador: {}/{}",
+                         self.id, delta, self.station_broadcast_accumulator, STATION_BROADCAST_THRESHOLD);
+
+                if self.station_broadcast_accumulator >= STATION_BROADCAST_THRESHOLD {
+                    println!("[Coord {}] Umbral superado. Propagando a estaciones.", self.id);
+                    self.update_stations_cache();
+                } else {
+                    println!("[Coord {}] Cambio absorbido.", self.id);
+                }
             }
             CentralToSubserverMsg::NotLeader {
                 leader_id,

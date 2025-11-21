@@ -773,13 +773,27 @@ impl Handler<ActMsgGlobalCacheBulkUpdate> for Station {
                 soft_limit_price: new_data.soft_limit_price,
                 hard_limit_price: new_data.hard_limit_price,
             };
-
             self.card_cache.insert(card_id, station_data);
-            println!(
-                "[Station {}] Actualizada mi cache por mensaje de subserver",
-                self.id
-            )
         }
+
+        if let Some((_, pending_sales)) = &self.pending_ack_buffer {
+            for sale in pending_sales {
+                if let Some(cache) = self.card_cache.get_mut(&sale.card_id) {
+                    cache.last_known_global_spent += sale.price_amount;
+                }
+            }
+        }
+
+        for sale in &self.offline_buffer {
+            if let Some(cache) = self.card_cache.get_mut(&sale.card_id) {
+                cache.last_known_global_spent += sale.price_amount;
+            }
+        }
+
+        println!(
+            "[Station {}] Caché sincronizada (Server Base + Buffers Locales). Entradas: {}",
+            self.id, self.card_cache.len()
+        );
     }
 }
 
