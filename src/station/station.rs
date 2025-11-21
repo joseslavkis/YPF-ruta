@@ -1,4 +1,7 @@
 use crate::config::ProcesoInfo;
+use crate::station::offline_storage::{
+    MsgAppendSale, MsgClearAll, MsgGetAllAndClear, OfflineStorage,
+};
 use crate::station::pump::Pump;
 use crate::utils::messages::{
     ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse,
@@ -8,6 +11,7 @@ use crate::utils::messages::{
     StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse,
 };
 use crate::utils::types::{OfflineBatchId, OfflineSale, StationCardCache, SubserverClientType};
+use actix::dev::ResponseActFuture;
 use actix::prelude::*;
 use bincode;
 use rand::Rng;
@@ -40,6 +44,7 @@ pub struct Station {
     pump_addrs: Vec<Addr<Pump>>,
     pending_ack_buffer: Option<(OfflineBatchId, Vec<OfflineSale>)>,
     batch_id_counter: OfflineBatchId,
+    offline_storage: Addr<OfflineStorage>,
 }
 
 impl Station {
@@ -50,6 +55,8 @@ impl Station {
         listen_addr: SocketAddr,
         map: HashMap<usize, ProcesoInfo>,
     ) -> Self {
+        let offline_storage = OfflineStorage::new(id).start();
+
         Station {
             id,
             subserver_addr: Arc::new(TokioRwLock::new(subserver_addr)),
@@ -65,6 +72,7 @@ impl Station {
             pump_addrs: Vec::with_capacity(NUM_PUMPS),
             pending_ack_buffer: None,
             batch_id_counter: 1,
+            offline_storage,
         }
     }
     fn try_send_pending_batch(&mut self) {
@@ -564,7 +572,9 @@ impl Handler<MsgAskForSale> for Station {
                     approval_reason: "OfflineCache".to_string(),
                 };
 
-                self.offline_buffer.push(sale);
+                self.offline_buffer.push(sale.clone());
+
+                self.offline_storage.do_send(MsgAppendSale { sale });
 
                 if let Some(cache) = self.card_cache.get_mut(&msg.card_id) {
                     cache.last_known_global_spent += msg.amount_price;
@@ -687,15 +697,43 @@ impl Handler<MsgConnectionLost> for Station {
     }
 }
 impl Handler<MsgConnectionRestored> for Station {
-    type Result = ();
+    type Result = ResponseActFuture<Self, ()>;
     fn handle(&mut self, _msg: MsgConnectionRestored, _ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_online {
             self.is_online = true;
             println!(
-                "[Estación {}]: Conexión restaurada. Intentando sincronizar...",
+                "[Estación {}]: Conexión restaurada. Cargando ventas offline persistidas...",
                 self.id
             );
-            self.try_send_pending_batch();
+
+            let storage_addr = self.offline_storage.clone();
+
+            Box::pin(
+                storage_addr.send(MsgGetAllAndClear).into_actor(self).map(
+                    |res, act, _ctx| match res {
+                        Ok(stored_sales) => {
+                            if !stored_sales.is_empty() {
+                                println!(
+                                    "[Estación {}]: Cargadas {} ventas offline desde JSON.",
+                                    act.id,
+                                    stored_sales.len()
+                                );
+                                act.offline_buffer.extend(stored_sales);
+                            }
+                            act.try_send_pending_batch();
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[Estación {}]: Error al cargar ventas offline: {}",
+                                act.id, e
+                            );
+                            act.try_send_pending_batch();
+                        }
+                    },
+                ),
+            )
+        } else {
+            Box::pin(actix::fut::ready(()))
         }
     }
 }
@@ -711,6 +749,8 @@ impl Handler<ActMsgOfflineAck> for Station {
                     self.id, ack.batch_id
                 );
                 self.pending_ack_buffer = None;
+
+                self.offline_storage.do_send(MsgClearAll);
 
                 self.try_send_pending_batch();
             }
@@ -734,8 +774,11 @@ impl Handler<ActMsgGlobalCacheBulkUpdate> for Station {
                 hard_limit_price: new_data.hard_limit_price,
             };
 
-        self.card_cache.insert(card_id, station_data);
-        println!("[Station {}] Actualizada mi cache por mensaje de subserver", self.id)
+            self.card_cache.insert(card_id, station_data);
+            println!(
+                "[Station {}] Actualizada mi cache por mensaje de subserver",
+                self.id
+            )
         }
     }
 }

@@ -239,10 +239,10 @@ impl RegionalCoordinator {
             if let Some(cache) = self.card_cache.get_mut(card_id) {
                 cache.last_known_global_spent += amount;
 
-            self.station_broadcast_accumulator += *amount as usize; 
+                self.station_broadcast_accumulator += *amount as usize;
             }
         }
-            
+
         if self.station_broadcast_accumulator >= STATION_BROADCAST_THRESHOLD {
             self.update_stations_cache();
         }
