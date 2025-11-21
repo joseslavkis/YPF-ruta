@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use actix::prelude::*;
+use std::collections::HashMap;
 use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
 use tp_grupal_arustrados::config;
@@ -111,9 +111,8 @@ async fn start_station(
     System::current().stop();
 }
 
-
 fn extract_info() -> (u32, String) {
-    let args : Vec<String> = env::args().collect();
+    let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         eprintln!("Uso: cargo run --bin regional_coord <coord_id> <map_file>");
         std::process::exit(1);
@@ -130,12 +129,11 @@ fn extract_info() -> (u32, String) {
 }
 
 pub fn extract_config_map(file_name: String) -> HashMap<usize, ProcesoInfo> {
-    let config_map = match config::load_config(&file_name) {
+    match config::load_config(&file_name) {
         Ok(map) => map,
         Err(e) => {
             eprintln!("[Error]: No se pudo cargar mapa.json: {}", e);
             std::process::exit(1);
         }
-    };
-    config_map
+    }
 }

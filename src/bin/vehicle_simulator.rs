@@ -22,7 +22,9 @@ fn find_station_addr(map: &HashMap<usize, ProcesoInfo>, station_id: usize) -> Op
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
-        eprintln!("Uso: cargo run --bin vehicle_simulator <station_id> <card_id> <liters> <map_file>");
+        eprintln!(
+            "Uso: cargo run --bin vehicle_simulator <station_id> <card_id> <liters> <map_file>"
+        );
         std::process::exit(1);
     }
 

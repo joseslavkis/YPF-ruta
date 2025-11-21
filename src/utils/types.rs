@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
 
+pub type OfflineBatchId = u64;
 pub type CardId = usize;
 pub type CompanyId = usize;
 pub type StationId = usize;
@@ -19,6 +20,7 @@ pub const BULK_TIMEOUT_SECS: u64 = 10;
 pub const BULK_ACK_TIMEOUT_SECS: u64 = 30;
 pub const BULK_MIN_AMOUNT: u64 = 2000;
 pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+pub const STATION_BROADCAST_THRESHOLD: usize = 5000;
 
 /// Información del combustible elegido en una solicitud de carga.
 /// Se usa para calcular el monto total (litros * precio).
