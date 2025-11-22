@@ -10,15 +10,8 @@ pub use crate::utils::messages::{
     MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, StationListenerClientType,
     StationToSubserverMsg, SubserverToCentralMsg, SubserverToStationMsg,
 };
-use crate::utils::messages::{
-    ActMsgBulkRetry, ActMsgReportOfflineSalesBulk, MsgCoordinator, MsgGlobalCacheBulkUpdate,
-    MsgOfflineAck,
-};
-use crate::utils::types::{
-    BulkId, CentralServerClientType, FullCardData, OfflineBatchId, PendingBulk,
-    SubserverClientType, BULK_ACK_TIMEOUT_SECS, BULK_MIN_AMOUNT, BULK_TIMEOUT_SECS,
-    MAX_RETRY_DELAY, STATION_BROADCAST_THRESHOLD,
-};
+use crate::utils::messages::{ActMsgBulkRetry, ActMsgReportOfflineSalesBulk, ActMsgRiskCheckTimeout, MsgCoordinator, MsgGlobalCacheBulkUpdate, MsgOfflineAck};
+use crate::utils::types::{BulkId, CentralServerClientType, FullCardData, OfflineBatchId, PendingBulk, SubserverClientType, BULK_ACK_TIMEOUT_SECS, BULK_MIN_AMOUNT, BULK_TIMEOUT_SECS, MAX_RETRY_DELAY, STATION_BROADCAST_THRESHOLD, TIMEOUT_WAITING_BALANCE_CHECK_RESPONSE};
 use actix::prelude::*;
 use std::cmp::min;
 use std::collections::HashMap;
@@ -1060,7 +1053,7 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
     fn handle(
         &mut self,
         msg: ActMsgStationPaymentRequest,
-        _ctx: &mut Context<Self>,
+        ctx: &mut Context<Self>,
     ) -> Self::Result {
         let req = msg.request;
         println!(
@@ -1111,10 +1104,40 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
                 amount_price: req.amount_price,
             },
         ));
-        println!(
-            "[Coord. {}] Enviada consulta de balance al Central para tarjeta {}",
-            self.id, req.card_id
-        );
+        println!("[Coord. {}] Enviada consulta de balance al Central para tarjeta {}", self.id, req.card_id);
+
+        let s_id = msg.station_id;
+        let t_id = req.transaction_id;
+
+        ctx.run_later(Duration::from_secs(TIMEOUT_WAITING_BALANCE_CHECK_RESPONSE), move |_, ctx| {
+            ctx.address().do_send(ActMsgRiskCheckTimeout {
+                station_id: s_id,
+                transaction_id: t_id
+            });
+        });
+    }
+}
+
+
+impl Handler<ActMsgRiskCheckTimeout> for RegionalCoordinator {
+    type Result = ();
+
+    fn handle(&mut self, msg: ActMsgRiskCheckTimeout, _ctx: &mut Context<Self>) -> Self::Result {
+        if self.pending_risk_checks.remove(&(msg.station_id, msg.transaction_id)).is_some() {
+            println!(
+                "[Coord {}] TIMEOUT esperando al Central (T_id:{}). Cancelando operación.",
+                self.id, msg.transaction_id
+            );
+            if let Some(tx) = self.active_stations.get(&msg.station_id) {
+                let _ = tx.try_send(SubserverToStationMsg::PaymentResponse(MsgPaymentResponse {
+                    transaction_id: msg.transaction_id,
+                    card_id: 0,
+                    approved: false,
+                    reason: Some("Timeout: Central no responde".to_string()),
+                    cache_data: None,
+                }));
+            }
+        }
     }
 }
 
@@ -1330,11 +1353,10 @@ impl Handler<ActMsgBulkRetry> for RegionalCoordinator {
             return;
         }
 
-        let timeout_limit = Duration::from_secs(BULK_ACK_TIMEOUT_SECS);
         let mut bulks_to_retry: Vec<BulkId> = Vec::new();
 
         for (bulk_id, pending) in &self.pending_bulks {
-            if pending.timestamp.elapsed() >= timeout_limit {
+            if pending.timestamp.elapsed() >= Duration::from_secs(BULK_ACK_TIMEOUT_SECS) {
                 bulks_to_retry.push(*bulk_id);
             }
         }

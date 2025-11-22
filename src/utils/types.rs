@@ -26,6 +26,7 @@ pub const CENTRAL_BROADCAST_THRESHOLD: usize = 2000;
 pub const TIMEOUT_WAITING_OFFLINE_ACK: usize = 15;
 pub const MAX_BATCH_RETRIES: u32 = 3;
 pub const TIMEOUT_WAITING_PAYMENT_RESPONSE: u64 = 10;
+pub const TIMEOUT_WAITING_BALANCE_CHECK_RESPONSE: u64 = 5;
 /// Información del combustible elegido en una solicitud de carga.
 /// Se usa para calcular el monto total (litros * precio).
 #[derive(Serialize, Deserialize, Debug, Clone)]

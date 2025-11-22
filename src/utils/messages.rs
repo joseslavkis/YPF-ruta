@@ -24,6 +24,14 @@ pub struct MsgOfflineAck {
     pub station_id: u32,
     pub batch_id: OfflineBatchId,
 }
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Timer interno: La consulta al Central tardó demasiado.
+pub struct ActMsgRiskCheckTimeout {
+    pub station_id: u32,
+    pub transaction_id: u64,
+}
+
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum StationToSubserverMsg {
