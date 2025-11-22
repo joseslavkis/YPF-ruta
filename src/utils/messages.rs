@@ -18,6 +18,10 @@ pub struct MsgReportOfflineSalesBulk {
     pub sales: Vec<OfflineSale>,
 }
 
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgPeriodicStationCheck;
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Subservidor -> Estación: Confirmación de que el lote fue procesado.
 pub struct MsgOfflineAck {

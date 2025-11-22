@@ -10,8 +10,14 @@ pub use crate::utils::messages::{
     MsgPaymentRequest, MsgPaymentResponse, MsgReportBulk, PeerToPeerMsg, StationListenerClientType,
     StationToSubserverMsg, SubserverToCentralMsg, SubserverToStationMsg,
 };
-use crate::utils::messages::{ActMsgBulkRetry, ActMsgReportOfflineSalesBulk, ActMsgRiskCheckTimeout, MsgCoordinator, MsgGlobalCacheBulkUpdate, MsgOfflineAck};
-use crate::utils::types::{BulkId, CentralServerClientType, FullCardData, OfflineBatchId, PendingBulk, SubserverClientType, BULK_ACK_TIMEOUT_SECS, BULK_MIN_AMOUNT, BULK_TIMEOUT_SECS, MAX_RETRY_DELAY, STATION_BROADCAST_THRESHOLD, TIMEOUT_WAITING_BALANCE_CHECK_RESPONSE};
+use crate::utils::messages::{
+    ActMsgBulkRetry, ActMsgPeriodicStationCheck, ActMsgReportOfflineSalesBulk, ActMsgRiskCheckTimeout, MsgCoordinator, MsgGlobalCacheBulkUpdate, MsgOfflineAck
+};
+use crate::utils::types::{
+    BulkId, CentralServerClientType, FullCardData, OfflineBatchId, PendingBulk,
+    SubserverClientType, BULK_ACK_TIMEOUT_SECS, BULK_MIN_AMOUNT, BULK_TIMEOUT_SECS,
+    MAX_RETRY_DELAY, STATION_BROADCAST_THRESHOLD, TIMEOUT_WAITING_BALANCE_CHECK_RESPONSE,
+};
 use actix::prelude::*;
 use std::cmp::min;
 use std::collections::HashMap;
@@ -923,6 +929,7 @@ impl Handler<ActMsgRegisterStation> for RegionalCoordinator {
             self.id, msg.station_id
         );
         self.active_stations.insert(msg.station_id, msg.tx);
+        self.pending_station_notifications.retain(|r| r.station_id != msg.station_id as usize);
     }
 }
 
@@ -1003,6 +1010,31 @@ impl Handler<ActMsgPeerDisconnected> for RegionalCoordinator {
         if Some(msg.peer_id as usize) == self.leader_id {
             self.start_election(ctx);
         }
+    }
+}
+impl Handler<ActMsgPeriodicStationCheck> for RegionalCoordinator {
+    type Result = ();
+    fn handle(&mut self, _msg: ActMsgPeriodicStationCheck, ctx: &mut Context<Self>) -> Self::Result {
+        if self.is_leader {
+            let all_stations: Vec<(usize, SocketAddr)> = self.map.iter()
+                .filter(|(_, info)| info.role == "station")
+                .filter_map(|(id, info)| {
+                     format!("{}:{}", info.ip, info.port).parse().ok().map(|a| (*id, a))
+                })
+                .collect();
+
+            for (sid, addr) in all_stations {
+                if !self.active_stations.contains_key(&(sid as u32)) {
+                    if !self.pending_station_notifications.iter().any(|r| r.station_id == sid) {
+                        println!("[Coord. {}] Heartbeat: Estación {} desconectada. Iniciando conexión proactiva.", self.id, sid);
+                        self.pending_station_notifications.push(StationNotificationRetry::new(sid, addr));
+                    }
+                }
+            }
+        }
+        ctx.run_later(Duration::from_secs(10), |_, ctx| {
+            ctx.address().do_send(ActMsgPeriodicStationCheck);
+        });
     }
 }
 
@@ -1104,26 +1136,35 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
                 amount_price: req.amount_price,
             },
         ));
-        println!("[Coord. {}] Enviada consulta de balance al Central para tarjeta {}", self.id, req.card_id);
+        println!(
+            "[Coord. {}] Enviada consulta de balance al Central para tarjeta {}",
+            self.id, req.card_id
+        );
 
         let s_id = msg.station_id;
         let t_id = req.transaction_id;
 
-        ctx.run_later(Duration::from_secs(TIMEOUT_WAITING_BALANCE_CHECK_RESPONSE), move |_, ctx| {
-            ctx.address().do_send(ActMsgRiskCheckTimeout {
-                station_id: s_id,
-                transaction_id: t_id
-            });
-        });
+        ctx.run_later(
+            Duration::from_secs(TIMEOUT_WAITING_BALANCE_CHECK_RESPONSE),
+            move |_, ctx| {
+                ctx.address().do_send(ActMsgRiskCheckTimeout {
+                    station_id: s_id,
+                    transaction_id: t_id,
+                });
+            },
+        );
     }
 }
-
 
 impl Handler<ActMsgRiskCheckTimeout> for RegionalCoordinator {
     type Result = ();
 
     fn handle(&mut self, msg: ActMsgRiskCheckTimeout, _ctx: &mut Context<Self>) -> Self::Result {
-        if self.pending_risk_checks.remove(&(msg.station_id, msg.transaction_id)).is_some() {
+        if self
+            .pending_risk_checks
+            .remove(&(msg.station_id, msg.transaction_id))
+            .is_some()
+        {
             println!(
                 "[Coord {}] TIMEOUT esperando al Central (T_id:{}). Cancelando operación.",
                 self.id, msg.transaction_id
@@ -1177,7 +1218,10 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                 let delta = metric_after.abs_diff(metric_before);
                 self.card_cache.insert(u.card_id, u.data);
 
-                println!("[Coord {}] Cache actualizada para tarjeta {}. Delta: {}", self.id, u.card_id, delta);
+                println!(
+                    "[Coord {}] Cache actualizada para tarjeta {}. Delta: {}",
+                    self.id, u.card_id, delta
+                );
 
                 self.station_broadcast_accumulator += delta as usize;
 
@@ -1188,7 +1232,9 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
             CentralToSubserverMsg::GlobalCacheBulkUpdate(u) => {
                 println!("[Coord {}] Recibido Bulk Update del Central.", self.id);
 
-                let metric_before: u64 = self.card_cache.values()
+                let metric_before: u64 = self
+                    .card_cache
+                    .values()
                     .map(|c| c.last_known_global_spent + c.hard_limit_price)
                     .sum();
 
@@ -1200,7 +1246,8 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                     }
                 }
 
-                let metric_after: u64 = fresh_cache.values()
+                let metric_after: u64 = fresh_cache
+                    .values()
                     .map(|c| c.last_known_global_spent + c.hard_limit_price)
                     .sum();
 
@@ -1209,11 +1256,16 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
                 let delta = metric_after.abs_diff(metric_before);
                 self.station_broadcast_accumulator += delta as usize;
 
-                println!("[Coord {}] Bulk procesado. Delta: {}. Acumulador: {}/{}",
-                         self.id, delta, self.station_broadcast_accumulator, STATION_BROADCAST_THRESHOLD);
+                println!(
+                    "[Coord {}] Bulk procesado. Delta: {}. Acumulador: {}/{}",
+                    self.id, delta, self.station_broadcast_accumulator, STATION_BROADCAST_THRESHOLD
+                );
 
                 if self.station_broadcast_accumulator >= STATION_BROADCAST_THRESHOLD {
-                    println!("[Coord {}] Umbral superado. Propagando a estaciones.", self.id);
+                    println!(
+                        "[Coord {}] Umbral superado. Propagando a estaciones.",
+                        self.id
+                    );
                     self.update_stations_cache();
                 } else {
                     println!("[Coord {}] Cambio absorbido.", self.id);
@@ -1297,8 +1349,46 @@ impl Handler<ActMsgRetryNotifyStations> for RegionalCoordinator {
     type Result = ();
     fn handle(&mut self, _msg: ActMsgRetryNotifyStations, ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_leader || self.pending_station_notifications.is_empty() {
+            ctx.run_later(Duration::from_secs(1), |_, ctx| {
+                ctx.address().do_send(ActMsgRetryNotifyStations);
+            });
             return;
         }
+
+        let (ready_to_retry, waiting): (Vec<_>, Vec<_>) = self.pending_station_notifications
+            .drain(..)
+            .partition(|r| r.should_retry());
+
+        self.pending_station_notifications = waiting;
+
+        let my_addr_str = self.get_my_listen_addr().unwrap().to_string();
+        let leader_msg = MsgNewLeader {
+            new_leader_id: self.id as u32,
+            new_leader_addr: my_addr_str,
+        };
+        let coord_id = self.id;
+        let self_addr = ctx.address();
+
+        for mut retry_item in ready_to_retry {
+            let msg_clone = leader_msg.clone();
+            let self_addr_clone = self_addr.clone();
+            
+            retry_item.retry_count += 1; 
+            retry_item.last_attempt = Instant::now();
+
+            actix::spawn(async move {
+                println!("[Coord. {}] Intentando conectar a Estación {} (Intento {})...", coord_id, retry_item.station_id, retry_item.retry_count);
+                
+                if let Err(e) = notify_station_new_leader(coord_id, retry_item.station_id, retry_item.station_addr, msg_clone).await {
+                    println!("[Coord. {}] Fallo al conectar Estación {}: {}. Volverá a cola.", coord_id, retry_item.station_id, e);
+                    
+                    self_addr_clone.do_send(ActMsgAddRetries { retries: vec![retry_item] });
+                } else {
+                    println!("[Coord. {}] Conexión exitosa con Estación {}.", coord_id, retry_item.station_id);
+                }
+            });
+        }
+
         ctx.run_later(Duration::from_secs(1), |_, ctx| {
             ctx.address().do_send(ActMsgRetryNotifyStations);
         });
