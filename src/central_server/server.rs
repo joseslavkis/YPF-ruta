@@ -1,3 +1,8 @@
+use crate::central_server::database::CentralDatabase;
+use crate::central_server::database::DbEvent;
+use crate::central_server::database::MsgLoadDbState;
+use crate::central_server::database::MsgOverwriteDb;
+use crate::central_server::database::MsgPersistEvent;
 use crate::config::ProcesoInfo;
 use crate::utils::messages::*;
 use crate::utils::types::*;
@@ -26,51 +31,30 @@ pub struct CentralServer {
     waiting_for_ok: bool,
     state_version: u64,
     broadcast_accumulator: usize,
+    db_addr: Addr<CentralDatabase>,
 }
 
 impl Actor for CentralServer {
     type Context = Context<Self>;
 
     fn started(&mut self, ctx: &mut Self::Context) {
-        if let Some(listen_addr) = self.get_my_listen_addr() {
-            let addr = ctx.address();
-            let id = self.id;
-            actix::spawn(async move {
-                launch_unified_server(id, addr, listen_addr).await;
-            });
-        } else {
-            eprintln!(
-                "[Central {}] No se encontró dirección de escucha en mapa.",
-                self.id
-            );
-            ctx.stop();
-        }
 
-        // Lanzar conectores P2P hacia peers con ID menor (igual que coordinador)
-        let self_id = self.id;
-        let cerebro_addr = ctx.address();
-        for (peer_id_usize, info) in &self.map {
-            if *peer_id_usize < self_id
-                && info.role == "central_server"
-                && *peer_id_usize != self_id
-            {
-                let peer_info_clone = info.clone();
-                let cerebro_clone = cerebro_addr.clone();
-                println!(
-                    "[Central {}] Iniciando tarea de conexión P2P a central peer {}",
-                    self_id, peer_id_usize
-                );
-                actix::spawn(async move {
-                    launch_peer_connector(self_id, cerebro_clone, peer_info_clone).await;
-                });
-            }
-        }
-
-        ctx.run_later(std::time::Duration::from_secs(5), |act, ctx| {
-            if act.leader_id.is_none() {
-                act.start_election(ctx);
-            }
-        });
+        self.db_addr.send(MsgLoadDbState)
+            .into_actor(self)
+            .map(|res, act, ctx| {
+                match res {
+                    Ok((companies, cards)) => {
+                        act.all_companies = companies;
+                        act.all_cards = cards;
+                        println!("[Central {}] Estado cargado: {} Comps, {} Cards.", act.id, act.all_companies.len(), act.all_cards.len());
+                    }
+                    Err(e) => {
+                        eprintln!("[Central {}] CRITICAL: Fallo al cargar DB: {}", act.id, e);
+                    }
+                }
+                act.launch_network_services(ctx);
+            })
+            .wait(ctx);
     }
 }
 
@@ -83,6 +67,8 @@ impl CentralServer {
             "[Central {}] (Cerebro): Base de datos simulada cargada.",
             id
         );
+
+        let db_addr = CentralDatabase::new(id).start();
 
         Ok(Self {
             id,
@@ -99,7 +85,41 @@ impl CentralServer {
             waiting_for_ok: false,
             state_version: 0,
             broadcast_accumulator: 0,
+            db_addr,
         })
+    }
+
+    fn launch_network_services(&self, ctx: &mut Context<Self>) {
+        if let Some(listen_addr) = self.get_my_listen_addr() {
+            let addr = ctx.address();
+            let id = self.id;
+            actix::spawn(async move {
+                launch_unified_server(id, addr, listen_addr).await;
+            });
+        } else {
+            eprintln!("[Central {}] No se encontró dirección de escucha.", self.id);
+        }
+
+        let self_id = self.id;
+        let cerebro_addr = ctx.address();
+        for (peer_id_usize, info) in &self.map {
+            if *peer_id_usize < self_id
+                && info.role == "central_server"
+                && *peer_id_usize != self_id
+            {
+                let peer_info_clone = info.clone();
+                let cerebro_clone = cerebro_addr.clone();
+                actix::spawn(async move {
+                    launch_peer_connector(self_id, cerebro_clone, peer_info_clone).await;
+                });
+            }
+        }
+
+        ctx.run_later(std::time::Duration::from_secs(5), |act, ctx| {
+            if act.leader_id.is_none() {
+                act.start_election(ctx);
+            }
+        });
     }
 
     fn get_my_listen_addr(&self) -> Option<SocketAddr> {
@@ -167,6 +187,10 @@ impl CentralServer {
                 cards_in_company: HashSet::new(),
             };
             e.insert(new_company);
+            self.db_addr.do_send(MsgPersistEvent(DbEvent::CompanyCreated {
+                id: req.company_id,
+                limit: req.global_limit
+            }));
             message = format!(
                 "Compañía {} creada con límite {}.",
                 req.company_id, req.global_limit
@@ -301,6 +325,11 @@ impl CentralServer {
         if let Some(company) = self.all_companies.get_mut(&req.company_id) {
             company.cards_in_company.insert(req.card_id);
         }
+        self.db_addr.do_send(MsgPersistEvent(DbEvent::CardCreated {
+            id: req.card_id,
+            company_id: req.company_id,
+            limit: req.individual_limit
+        }));
 
         println!(
             "[Central {}] Tarjeta {} creada para Compañía {}.",
@@ -586,6 +615,11 @@ impl CentralServer {
         card_data.individual_limit_price = new_limit;
         card_data.hard_limit = new_limit;
         card_data.soft_limit = (new_limit as f64 * 0.8) as u64;
+        
+        self.db_addr.do_send(MsgPersistEvent(DbEvent::CardLimitUpdated { 
+            id: card_id, 
+            new_limit 
+        }));
 
         let update_msg = CentralToSubserverMsg::GlobalCacheUpdate(MsgGlobalCacheUpdate {
             card_id,
@@ -645,6 +679,9 @@ impl CentralServer {
         }
         let old_limit = company_data.global_limit_price;
         company_data.global_limit_price = new_limit;
+
+        self.db_addr.do_send(MsgPersistEvent(DbEvent::CompanyLimitUpdated { id: company_id, new_limit }));
+
         let limit_delta = new_limit.abs_diff(old_limit);
         self.broadcast_accumulator += limit_delta as usize;
         self.check_and_broadcast_accumulated();
@@ -859,6 +896,7 @@ impl CentralServer {
                     self.all_companies = companies;
                     self.all_cards = cards;
                     self.locked_resources = locked;
+                    self.db_addr.do_send(MsgOverwriteDb{companies: self.all_companies.clone(), cards: self.all_cards.clone()});
                     println!(
                         "[Central {}] Snapshot aplicado (version {}).",
                         self.id, version
@@ -880,6 +918,10 @@ impl CentralServer {
                         current_global_spent: 0,
                         cards_in_company: HashSet::new(),
                     });
+                self.db_addr.do_send(MsgPersistEvent(DbEvent::CompanyCreated { 
+                    id: company_id, 
+                    limit: global_limit 
+                }));
             }
             CentralReplicationMsg::ApplyCardCreate {
                 version,
@@ -902,6 +944,11 @@ impl CentralServer {
                 if let Some(comp) = self.all_companies.get_mut(&company_id) {
                     comp.cards_in_company.insert(card_id);
                 }
+                self.db_addr.do_send(MsgPersistEvent(DbEvent::CardCreated { 
+                    id: card_id, 
+                    company_id, 
+                    limit: individual_limit 
+                }));
             }
             CentralReplicationMsg::ApplyCompanyLimitUpdate {
                 version,
@@ -914,6 +961,10 @@ impl CentralServer {
                 if let Some(c) = self.all_companies.get_mut(&company_id) {
                     c.global_limit_price = new_limit;
                 }
+                self.db_addr.do_send(MsgPersistEvent(DbEvent::CompanyLimitUpdated { 
+                    id: company_id, 
+                    new_limit 
+                }));
             }
             CentralReplicationMsg::ApplyCardLimitUpdate {
                 version,
@@ -928,6 +979,10 @@ impl CentralServer {
                     card.hard_limit = new_limit;
                     card.soft_limit = (new_limit as f64 * 0.8) as u64;
                 }
+                self.db_addr.do_send(MsgPersistEvent(DbEvent::CardLimitUpdated { 
+                    id: card_id, 
+                    new_limit 
+                }));
             }
             CentralReplicationMsg::ApplyBulkSpend { version, bulks } => {
                 if version > self.state_version {
@@ -939,6 +994,7 @@ impl CentralServer {
                         if let Some(company) = self.all_companies.get_mut(&card.company_id) {
                             company.current_global_spent += amount;
                         }
+                        self.db_addr.do_send(MsgPersistEvent(DbEvent::BalanceUpdated{card_id, amount}));
                     }
                 }
             }
@@ -1249,7 +1305,7 @@ impl Handler<MsgReportBulk> for CentralServer {
                     .entry(card_id)
                     .and_modify(|v| *v += charge_amount)
                     .or_insert(charge_amount);
-
+                self.db_addr.do_send(MsgPersistEvent(DbEvent::BalanceUpdated{card_id: card_id, amount: charge_amount}));
                 let company_id = card_data.company_id;
 
                 if let Some(company_data) = self.all_companies.get_mut(&company_id) {
@@ -1311,25 +1367,27 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
                     return;
                 }
             }
-            // Si no conocemos líder, no respondemos -> subservidor reintentará
+            return;
         }
+
         let mut approved = false;
         let mut reason = Some("Tarjeta no encontrada".to_string());
         let mut cache_data: Option<FullCardData> = None;
-
         let mut replicate_single: Option<(usize, u64)> = None;
+
         if let Some(card) = self.all_cards.get_mut(&msg.card_id) {
             let estimated_spent = card.current_spent + msg.amount_price;
 
             if estimated_spent <= card.individual_limit_price {
                 approved = true;
                 reason = None;
+                
                 card.current_spent += msg.amount_price;
                 if let Some(company) = self.all_companies.get_mut(&card.company_id) {
                     company.current_global_spent += msg.amount_price;
                 } else {
                     println!(
-                        "[Central {}] Advertencia: Tarjeta {} aprobada, pero la compañía {} no se encontró en all_companies.",
+                        "[Central {}] Advertencia: Tarjeta {} aprobada, pero la compañía {} no se encontró.",
                         self.id, msg.card_id, card.company_id
                     );
                 }
@@ -1342,7 +1400,13 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
             }
             cache_data = Some(card.clone().into());
         }
+
         if let Some((cid, amt)) = replicate_single {
+            self.db_addr.do_send(MsgPersistEvent(DbEvent::BalanceUpdated {
+                card_id: cid,
+                amount: amt
+            }));
+
             let mut one = HashMap::new();
             one.insert(cid, amt);
             let ver = self.next_version();
@@ -1366,7 +1430,7 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
                 .try_send(CentralToSubserverMsg::BalanceCheckResponse(response))
                 .is_err()
             {
-                println!("[Central {}] Error enviando BalanceCheckResponse a Subservidor {} (canal lleno)", self.id, msg.subserver_id);
+                println!("[Central {}] Error enviando respuesta a Subservidor {} (canal lleno)", self.id, msg.subserver_id);
             }
         } else {
             println!(

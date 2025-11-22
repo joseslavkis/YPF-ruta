@@ -4,7 +4,7 @@ use crate::station::offline_storage::{
     MsgAppendSale, OfflineStorage,
 };
 use crate::station::pump::Pump;
-use crate::utils::messages::{ActMsgBatchAckTimeout, ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse, ActMsgPaymentTimeout, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgLoadAll, MsgPaymentRequest, MsgReportOfflineSalesBulk, MsgUpdateStorage, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse};
+use crate::utils::messages::{ActMsgBatchAckTimeout, ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse, ActMsgPaymentTimeout, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgLoadAll, MsgLoadBatchId, MsgPaymentRequest, MsgReportOfflineSalesBulk, MsgSaveBatchId, MsgUpdateStorage, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse};
 use crate::utils::types::{OfflineBatchId, OfflineSale, StationCardCache, SubserverClientType, MAX_BATCH_RETRIES, TIMEOUT_WAITING_OFFLINE_ACK, TIMEOUT_WAITING_PAYMENT_RESPONSE};
 use actix::prelude::*;
 use bincode;
@@ -77,7 +77,8 @@ impl Station {
         if !self.offline_buffer.is_empty() {
             let batch_id = self.batch_id_counter;
             self.batch_id_counter += 1;
-
+            
+            self.offline_storage.do_send(MsgSaveBatchId(self.batch_id_counter));
             let sales_to_send = std::mem::take(&mut self.offline_buffer);
 
             println!("[Estación {}]: Enviando BULK #{} ({} ventas). Intento 1.", self.id, batch_id, sales_to_send.len());
@@ -133,6 +134,17 @@ impl Actor for Station {
                         println!("[Estación {}] Recuperadas {} ventas del disco.", act.id, sales.len());
                         act.offline_buffer.extend(sales);
                     }
+                }
+            })
+            .wait(ctx);
+        
+        let storage2 = self.offline_storage.clone();
+        storage2.send(MsgLoadBatchId)
+            .into_actor(self)
+            .map(|res, act, _ctx| {
+                if let Ok(id) = res {
+                    act.batch_id_counter = id;
+                    // println!("[Estación {}] Contador de lotes inicializado en {}.", act.id, id);
                 }
             })
             .wait(ctx);

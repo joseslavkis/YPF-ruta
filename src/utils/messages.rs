@@ -36,7 +36,13 @@ pub struct ActMsgRiskCheckTimeout {
     pub transaction_id: u64,
 }
 
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSaveBatchId(pub u64);
 
+#[derive(Message)]
+#[rtype(result = "u64")]
+pub struct MsgLoadBatchId;
 #[derive(Serialize, Deserialize, Debug)]
 pub enum StationToSubserverMsg {
     PaymentRequest(MsgPaymentRequest),
