@@ -2,7 +2,6 @@ use std::io::Write;
 use std::io::{BufRead, BufReader};
 use crate::utils::types::OfflineSale;
 use actix::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::fs;
 use std::fs::OpenOptions;
 use std::path::PathBuf;

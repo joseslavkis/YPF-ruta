@@ -32,19 +32,6 @@ async fn main() {
     start_station(station_id, subserver_addr, station_listen_addr, config_map).await;
 }
 
-fn parse_station_id() -> u32 {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Uso: cargo run --bin station <station_id>");
-        std::process::exit(1);
-    }
-
-    args[1].parse().unwrap_or_else(|e| {
-        eprintln!("Error al parsear station_id: {}", e);
-        std::process::exit(1);
-    })
-}
-
 fn get_station_info(
     config_map: &std::collections::HashMap<usize, ProcesoInfo>,
     station_id: u32,

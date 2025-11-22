@@ -11,8 +11,7 @@ pub use crate::utils::messages::{
     StationToSubserverMsg, SubserverToCentralMsg, SubserverToStationMsg,
 };
 use crate::utils::messages::{
-    ActMsgBulkRetry, ActMsgReportOfflineSalesBulk, MsgCoordinator, MsgGlobalCacheBulkUpdate,
-    MsgOfflineAck,
+    ActMsgBulkRetry, ActMsgPeriodicStationCheck, ActMsgReportOfflineSalesBulk, MsgCoordinator, MsgGlobalCacheBulkUpdate, MsgOfflineAck
 };
 use crate::utils::types::{
     BulkId, CentralServerClientType, FullCardData, OfflineBatchId, PendingBulk,
@@ -540,6 +539,16 @@ impl Actor for RegionalCoordinator {
 
         self.schedule_bulk_timeout_check(ctx);
         self.schedule_bulk_ack_check(ctx);
+        
+
+        ctx.run_later(Duration::from_secs(1), |_, ctx| {
+             ctx.address().do_send(ActMsgRetryNotifyStations);
+        });
+        
+        // 2. Iniciar el Heartbeat (Chequeo Periódico) para detectar estaciones faltantes
+        ctx.run_later(Duration::from_secs(5), |_, ctx| {
+             ctx.address().do_send(ActMsgPeriodicStationCheck);
+        });
 
         ctx.run_later(Duration::from_secs(5), |act, ctx| {
             if act.leader_id.is_none() {
@@ -930,6 +939,40 @@ impl Handler<ActMsgRegisterStation> for RegionalCoordinator {
             self.id, msg.station_id
         );
         self.active_stations.insert(msg.station_id, msg.tx);
+        self.pending_station_notifications.retain(|r| r.station_id != msg.station_id as usize);
+    }
+}
+
+
+impl Handler<ActMsgPeriodicStationCheck> for RegionalCoordinator {
+    type Result = ();
+    fn handle(&mut self, _msg: ActMsgPeriodicStationCheck, ctx: &mut Context<Self>) -> Self::Result {
+        // Solo si soy líder me preocupo por conectar a las estaciones
+        if self.is_leader {
+            // Buscar todas las estaciones en el mapa de configuración
+            let all_stations: Vec<(usize, SocketAddr)> = self.map.iter()
+                .filter(|(_, info)| info.role == "station")
+                .filter_map(|(id, info)| {
+                     format!("{}:{}", info.ip, info.port).parse().ok().map(|a| (*id, a))
+                })
+                .collect();
+
+            for (sid, addr) in all_stations {
+                // Si NO está conectada activamente
+                if !self.active_stations.contains_key(&(sid as u32)) {
+                    // Y NO está ya en la cola de reintentos pendiente
+                    if !self.pending_station_notifications.iter().any(|r| r.station_id == sid) {
+                        println!("[Coord. {}] Heartbeat: Estación {} desconectada. Agregando a cola de conexión.", self.id, sid);
+                        self.pending_station_notifications.push(StationNotificationRetry::new(sid, addr));
+                    }
+                }
+            }
+        }
+
+        // Re-programar el chequeo en 10 segundos
+        ctx.run_later(Duration::from_secs(10), |_, ctx| {
+            ctx.address().do_send(ActMsgPeriodicStationCheck);
+        });
     }
 }
 
@@ -1274,8 +1317,47 @@ impl Handler<ActMsgRetryNotifyStations> for RegionalCoordinator {
     type Result = ();
     fn handle(&mut self, _msg: ActMsgRetryNotifyStations, ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_leader || self.pending_station_notifications.is_empty() {
+            ctx.run_later(Duration::from_secs(1), |_, ctx| {
+                ctx.address().do_send(ActMsgRetryNotifyStations);
+            });
             return;
         }
+
+        let (ready_to_retry, waiting): (Vec<_>, Vec<_>) = self.pending_station_notifications
+            .drain(..)
+            .partition(|r| r.should_retry());
+
+        self.pending_station_notifications = waiting;
+
+        let my_addr_str = self.get_my_listen_addr().unwrap().to_string();
+        let leader_msg = MsgNewLeader {
+            new_leader_id: self.id as u32,
+            new_leader_addr: my_addr_str,
+        };
+
+        let coord_id = self.id;
+        let self_addr = ctx.address();
+
+        for mut retry_item in ready_to_retry {
+            let msg_clone = leader_msg.clone();
+            let self_addr_clone = self_addr.clone();
+            
+            retry_item.retry_count += 1; 
+            retry_item.last_attempt = Instant::now();
+
+            actix::spawn(async move {
+                println!("[Coord. {}] Intentando conectar a Estación {} (Intento {})...", coord_id, retry_item.station_id, retry_item.retry_count);
+                
+                if let Err(e) = notify_station_new_leader(coord_id, retry_item.station_id, retry_item.station_addr, msg_clone).await {
+                    println!("[Coord. {}] Fallo al conectar Estación {}: {}. Volverá a cola.", coord_id, retry_item.station_id, e);
+                    
+                    self_addr_clone.do_send(ActMsgAddRetries { retries: vec![retry_item] });
+                } else {
+                    println!("[Coord. {}] Conexión exitosa con Estación {}.", coord_id, retry_item.station_id);
+                }
+            });
+        }
+
         ctx.run_later(Duration::from_secs(1), |_, ctx| {
             ctx.address().do_send(ActMsgRetryNotifyStations);
         });
