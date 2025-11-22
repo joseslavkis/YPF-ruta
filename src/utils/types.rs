@@ -23,7 +23,9 @@ pub const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
 pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 pub const STATION_BROADCAST_THRESHOLD: usize = 5000;
 pub const CENTRAL_BROADCAST_THRESHOLD: usize = 2000;
-
+pub const TIMEOUT_WAITING_OFFLINE_ACK: usize = 15;
+pub const MAX_BATCH_RETRIES: u32 = 3;
+pub const TIMEOUT_WAITING_PAYMENT_RESPONSE: u64 = 10;
 /// Información del combustible elegido en una solicitud de carga.
 /// Se usa para calcular el monto total (litros * precio).
 #[derive(Serialize, Deserialize, Debug, Clone)]

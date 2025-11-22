@@ -250,6 +250,18 @@ pub struct ActMsgAdminDisconnected {
     pub admin_id: u32,
 }
 
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgBatchAckTimeout {
+    pub batch_id: OfflineBatchId,
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActMsgPaymentTimeout {
+    pub transaction_id: u64,
+}
+
 // Cerebro (CentralServer) --> Oreja (AdminConnection)
 #[derive(Message)]
 #[rtype(result = "()")]

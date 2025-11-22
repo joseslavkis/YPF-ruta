@@ -4,9 +4,8 @@ use crate::station::offline_storage::{
     MsgAppendSale, OfflineStorage,
 };
 use crate::station::pump::Pump;
-use crate::utils::messages::{ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgLoadAll, MsgPaymentRequest, MsgReportOfflineSalesBulk, MsgUpdateStorage, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse};
-use crate::utils::types::{OfflineBatchId, OfflineSale, StationCardCache, SubserverClientType};
-use actix::dev::ResponseActFuture;
+use crate::utils::messages::{ActMsgBatchAckTimeout, ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse, ActMsgPaymentTimeout, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgLoadAll, MsgPaymentRequest, MsgReportOfflineSalesBulk, MsgUpdateStorage, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse};
+use crate::utils::types::{OfflineBatchId, OfflineSale, StationCardCache, SubserverClientType, MAX_BATCH_RETRIES, TIMEOUT_WAITING_OFFLINE_ACK, TIMEOUT_WAITING_PAYMENT_RESPONSE};
 use actix::prelude::*;
 use bincode;
 use rand::Rng;
@@ -37,7 +36,7 @@ pub struct Station {
     pending_requests: HashMap<u64, Addr<Pump>>,
     ear_tx: Option<Sender<Vec<u8>>>,
     pump_addrs: Vec<Addr<Pump>>,
-    pending_ack_buffer: Option<(OfflineBatchId, Vec<OfflineSale>)>,
+    pending_ack_buffer: Option<(OfflineBatchId, Vec<OfflineSale>, u32)>,
     batch_id_counter: OfflineBatchId,
     offline_storage: Addr<OfflineStorage>,
 }
@@ -70,19 +69,18 @@ impl Station {
             offline_storage,
         }
     }
-    fn try_send_pending_batch(&mut self) {
-        if !self.offline_buffer.is_empty() && self.pending_ack_buffer.is_none() {
+    fn try_send_pending_batch(&mut self, ctx: &mut Context<Self>) {
+        if let Some(_) = &mut self.pending_ack_buffer {
+            return;
+        }
+
+        if !self.offline_buffer.is_empty() {
             let batch_id = self.batch_id_counter;
             self.batch_id_counter += 1;
 
             let sales_to_send = std::mem::take(&mut self.offline_buffer);
 
-            println!(
-                "[Estación {}]: Enviando BULK #{} ({} ventas).",
-                self.id,
-                batch_id,
-                sales_to_send.len()
-            );
+            println!("[Estación {}]: Enviando BULK #{} ({} ventas). Intento 1.", self.id, batch_id, sales_to_send.len());
 
             let msg = MsgReportOfflineSalesBulk {
                 station_id: self.id,
@@ -90,20 +88,23 @@ impl Station {
                 sales: sales_to_send.clone(),
             };
 
-            self.pending_ack_buffer = Some((batch_id, sales_to_send));
+            self.pending_ack_buffer = Some((batch_id, sales_to_send, 0));
 
-            if let Some(tx) = &self.ear_tx {
-                match bincode::serialize(&StationToSubserverMsg::ReportOfflineSalesBulk(msg)) {
-                    Ok(payload) => {
-                        let _ = tx.try_send(payload);
-                    }
-                    Err(e) => {
-                        println!("[Estación {}]: Error serializando BULK offline: {}", self.id, e);
-                        if let Some((_, ventas)) = self.pending_ack_buffer.take() {
-                            self.offline_buffer.splice(0..0, ventas);
-                        }
-                    }
+            self.send_bulk_to_network(msg);
+
+            ctx.run_later(Duration::from_secs(TIMEOUT_WAITING_OFFLINE_ACK as u64), move |_, ctx| {
+                ctx.address().do_send(ActMsgBatchAckTimeout { batch_id });
+            });
+        }
+    }
+
+    fn send_bulk_to_network(&self, msg: MsgReportOfflineSalesBulk) {
+        if let Some(tx) = &self.ear_tx {
+            match bincode::serialize(&StationToSubserverMsg::ReportOfflineSalesBulk(msg)) {
+                Ok(payload) => {
+                    let _ = tx.try_send(payload);
                 }
+                Err(e) => println!("Error serializando: {}", e),
             }
         }
     }
@@ -542,7 +543,7 @@ async fn launch_station_ear(
 impl Handler<MsgAskForSale> for Station {
     type Result = ();
 
-    fn handle(&mut self, msg: MsgAskForSale, _ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(&mut self, msg: MsgAskForSale, ctx: &mut Context<Self>) -> Self::Result {
         println!(
             "[Estación {}] (Cerebro): Recibida MsgAskForSale de Surtidor.",
             self.id
@@ -657,6 +658,25 @@ impl Handler<MsgAskForSale> for Station {
                 });
             }
         }
+
+        ctx.run_later(Duration::from_secs(TIMEOUT_WAITING_PAYMENT_RESPONSE), move |_, ctx| {
+            ctx.address().do_send(ActMsgPaymentTimeout { transaction_id: t_id });
+        });
+    }
+}
+
+impl Handler<ActMsgPaymentTimeout> for Station {
+    type Result = ();
+
+    fn handle(&mut self, msg: ActMsgPaymentTimeout, _ctx: &mut Context<Self>) -> Self::Result {
+        if let Some(pump_addr) = self.pending_requests.remove(&msg.transaction_id) {
+            println!("[Estación {}] TIMEOUT en venta Online (Tx {}). Liberando surtidor.", self.id, msg.transaction_id);
+
+            pump_addr.do_send(MsgFinalDecision {
+                approved: false,
+                reason: Some("Timeout: Subservidor no responde".to_string()),
+            });
+        }
     }
 }
 
@@ -704,7 +724,7 @@ impl Handler<MsgConnectionLost> for Station {
             );
             self.is_online = false;
 
-            if let Some((_, sales)) = self.pending_ack_buffer.take() {
+            if let Some((_, sales, _)) = self.pending_ack_buffer.take() {
                 println!(
                     "[Estación {}]: Restaurando {} ventas no confirmadas.",
                     self.id,
@@ -717,20 +737,66 @@ impl Handler<MsgConnectionLost> for Station {
 }
 impl Handler<MsgConnectionRestored> for Station {
     type Result = ();
-    fn handle(&mut self, _msg: MsgConnectionRestored, _ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(&mut self, _msg: MsgConnectionRestored, ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_online {
             self.is_online = true;
             println!("[Estación {}]: Conexión restaurada.", self.id);
-            self.try_send_pending_batch();
+            self.try_send_pending_batch(ctx);
+        }
+    }
+}
+
+impl Handler<ActMsgBatchAckTimeout> for Station {
+    type Result = ();
+
+    fn handle(&mut self, msg: ActMsgBatchAckTimeout, ctx: &mut Context<Self>) -> Self::Result {
+        let should_retry = if let Some((pending_id, sales, retries)) = &mut self.pending_ack_buffer {
+            if *pending_id == msg.batch_id {
+                if *retries < MAX_BATCH_RETRIES {
+                    *retries += 1;
+                    println!(
+                        "[Estación {}] Timeout Lote #{}. Reintentando (Intento {}/{})...",
+                        self.id, pending_id, *retries + 1, MAX_BATCH_RETRIES + 1
+                    );
+
+                    let retry_msg = MsgReportOfflineSalesBulk {
+                        station_id: self.id,
+                        batch_id: *pending_id,
+                        sales: sales.clone(),
+                    };
+
+                    let b_id = *pending_id;
+                    ctx.run_later(Duration::from_secs(TIMEOUT_WAITING_OFFLINE_ACK as u64), move |_, ctx| {
+                        ctx.address().do_send(ActMsgBatchAckTimeout { batch_id: b_id });
+                    });
+
+                    Some(retry_msg)
+                } else {
+                    println!(
+                        "[Estación {}] Timeout Lote #{}. Max reintentos alcanzados. Asumiendo conexión Zombie.",
+                        self.id, pending_id
+                    );
+                    ctx.address().do_send(MsgConnectionLost);
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(retry_msg) = should_retry {
+            self.send_bulk_to_network(retry_msg);
         }
     }
 }
 
 impl Handler<ActMsgOfflineAck> for Station {
     type Result = ();
-    fn handle(&mut self, msg: ActMsgOfflineAck, _ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(&mut self, msg: ActMsgOfflineAck, ctx: &mut Context<Self>) -> Self::Result {
         let ack = msg.0;
-        if let Some((pending_id, _)) = &self.pending_ack_buffer {
+        if let Some((pending_id, _, _)) = &self.pending_ack_buffer {
             if *pending_id == ack.batch_id {
                 println!("[Estación {}]: ACK recibido Lote #{}. Limpiando disco...", self.id, ack.batch_id);
                 self.pending_ack_buffer = None;
@@ -738,7 +804,7 @@ impl Handler<ActMsgOfflineAck> for Station {
                     sales: self.offline_buffer.clone()//mandamos esto por si ya teniamos offline sales
                 });
 
-                self.try_send_pending_batch();
+                self.try_send_pending_batch(ctx);
             }
         }
     }
@@ -761,7 +827,7 @@ impl Handler<ActMsgGlobalCacheBulkUpdate> for Station {
             self.card_cache.insert(card_id, station_data);
         }
 
-        if let Some((_, pending_sales)) = &self.pending_ack_buffer {
+        if let Some((_, pending_sales,  _)) = &self.pending_ack_buffer {
             for sale in pending_sales {
                 if let Some(cache) = self.card_cache.get_mut(&sale.card_id) {
                     cache.last_known_global_spent += sale.price_amount;
