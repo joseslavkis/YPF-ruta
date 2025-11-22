@@ -19,8 +19,10 @@ pub const COMMAND_TIMEOUT_SECS: u64 = 10;
 pub const BULK_TIMEOUT_SECS: u64 = 10;
 pub const BULK_ACK_TIMEOUT_SECS: u64 = 30;
 pub const BULK_MIN_AMOUNT: u64 = 2000;
+pub const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
 pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 pub const STATION_BROADCAST_THRESHOLD: usize = 5000;
+pub const CENTRAL_BROADCAST_THRESHOLD: usize = 2000;
 
 /// Información del combustible elegido en una solicitud de carga.
 /// Se usa para calcular el monto total (litros * precio).

@@ -231,7 +231,10 @@ mod tests {
 
         let resp = rx.await.expect("vehicle response");
         assert!(resp.approved);
-        assert_eq!(resp.reason.as_deref(), Some("Estación sin conexión"));
+        assert_eq!(
+            resp.reason.as_deref(),
+            Some("Aprobado por protocolo Offline")
+        );
     }
 
     #[actix_rt::test]

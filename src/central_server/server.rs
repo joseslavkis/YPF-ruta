@@ -25,6 +25,7 @@ pub struct CentralServer {
     leader_id: Option<usize>,
     waiting_for_ok: bool,
     state_version: u64,
+    broadcast_accumulator: usize,
 }
 
 impl Actor for CentralServer {
@@ -97,6 +98,7 @@ impl CentralServer {
             leader_id: None,
             waiting_for_ok: false,
             state_version: 0,
+            broadcast_accumulator: 0,
         })
     }
 
@@ -109,6 +111,29 @@ impl CentralServer {
                     .parse::<SocketAddr>()
                     .ok()
             })
+    }
+
+    fn check_and_broadcast_accumulated(&mut self) {
+        if self.broadcast_accumulator >= CENTRAL_BROADCAST_THRESHOLD {
+            println!("[Central {}] Umbral de cambios superado ({} >= {}). Propagando BulkUpdate...",
+                     self.id, self.broadcast_accumulator, CENTRAL_BROADCAST_THRESHOLD);
+
+            let mut all_cards_map: HashMap<usize, FullCardData> = HashMap::new();
+            for (card_id, card_data) in &self.all_cards {
+                all_cards_map.insert(*card_id, card_data.clone().into());
+            }
+
+            let bulk_msg = CentralToSubserverMsg::GlobalCacheBulkUpdate(MsgGlobalCacheBulkUpdate {
+                all_cards: all_cards_map,
+            });
+
+            for (sub_id, tx) in &self.active_subservers {
+                if tx.try_send(bulk_msg.clone()).is_err() {
+                    println!("[Central {}] Canal lleno hacia Subservidor {}.", self.id, sub_id);
+                }
+            }
+            self.broadcast_accumulator = 0;
+        }
     }
 
     fn get_listen_addr_by_id(&self, id: usize) -> Option<SocketAddr> {
@@ -557,7 +582,7 @@ impl CentralServer {
                 )),
             );
         }
-
+        let old_limit = card_data.hard_limit;
         card_data.individual_limit_price = new_limit;
         card_data.hard_limit = new_limit;
         card_data.soft_limit = (new_limit as f64 * 0.8) as u64;
@@ -574,6 +599,11 @@ impl CentralServer {
                 );
             }
         }
+
+        let limit_delta = new_limit.abs_diff(old_limit);
+        self.broadcast_accumulator += limit_delta as usize;
+        self.check_and_broadcast_accumulated();
+
         let ver = self.next_version();
         self.replicate_if_leader(CentralReplicationMsg::ApplyCardLimitUpdate {
             version: ver,
@@ -613,8 +643,12 @@ impl CentralServer {
                 )),
             );
         }
-
+        let old_limit = company_data.global_limit_price;
         company_data.global_limit_price = new_limit;
+        let limit_delta = new_limit.abs_diff(old_limit);
+        self.broadcast_accumulator += limit_delta as usize;
+        self.check_and_broadcast_accumulated();
+
         let ver = self.next_version();
         self.replicate_if_leader(CentralReplicationMsg::ApplyCompanyLimitUpdate {
             version: ver,
@@ -1205,9 +1239,12 @@ impl Handler<MsgReportBulk> for CentralServer {
         let mut success = true;
         let mut repl_bulks: HashMap<usize, u64> = HashMap::new();
 
+        let mut total_delta: u64 = 0;
+
         for (card_id, charge_amount) in msg.bulks {
             if let Some(card_data) = self.all_cards.get_mut(&card_id) {
                 card_data.current_spent += charge_amount;
+                total_delta += charge_amount;
                 repl_bulks
                     .entry(card_id)
                     .and_modify(|v| *v += charge_amount)
@@ -1250,6 +1287,10 @@ impl Handler<MsgReportBulk> for CentralServer {
                     self.id, bulk_id, subserver_id
                 );
             }
+        }
+        if total_delta > 0 {
+            self.broadcast_accumulator += total_delta as usize;
+            self.check_and_broadcast_accumulated();
         }
     }
 }
@@ -1443,10 +1484,9 @@ impl Handler<ActMsgElectionTimeout> for CentralServer {
 impl Handler<ActMsgPeerMessage> for CentralServer {
     type Result = ();
     fn handle(&mut self, msg: ActMsgPeerMessage, ctx: &mut Context<Self>) -> Self::Result {
-        println!(
-            "[Central {}] Mensaje peer {}: {:?}",
-            self.id, msg.peer_id, msg.msg
-        );
+        if !matches!(msg.msg, PeerToPeerMsg::Ping(_) | PeerToPeerMsg::Pong(_)) {
+            println!("[Central {}] Mensaje peer {}: {:?}", self.id, msg.peer_id, msg.msg);
+        }
         match msg.msg {
             PeerToPeerMsg::Election(id) => {
                 if id < self.id as u32 {
