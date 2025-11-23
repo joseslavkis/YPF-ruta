@@ -467,6 +467,10 @@ pub struct MsgCoordinator {
 
 #[derive(Message)]
 #[rtype(result = "()")]
+pub struct ActMsgPeriodicStationCheck;
+
+#[derive(Message)]
+#[rtype(result = "()")]
 /// Señal: conexión establecida con servidor central.
 pub struct ActMsgCentralConnected;
 
