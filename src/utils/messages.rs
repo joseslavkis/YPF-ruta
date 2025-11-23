@@ -1,3 +1,4 @@
+use crate::central_server::database::DbEvent;
 use crate::station::pump::Pump;
 use crate::utils::types::{BulkId, CentralServerClientType, OfflineBatchId, SubserverClientType};
 pub(crate) use crate::utils::types::{
@@ -66,6 +67,14 @@ pub struct MsgAdminCreateCard {
     pub company_id: usize,
     pub individual_limit: u64,
 }
+
+#[derive(Message)]
+#[rtype(result = "Result<(HashMap<usize, CentralCompanyData>, HashMap<usize, CentralCardData>), ()>")]
+pub struct MsgLoadDbState;
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgPersistEvent(pub DbEvent);
 
 #[derive(Message)]
 #[rtype(result = "()")]
