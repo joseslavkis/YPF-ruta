@@ -41,6 +41,7 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    /// Prueba que la función `load_config` carga correctamente un archivo JSON válido.
     fn load_config_success() {
         let tmp_dir = std::env::temp_dir();
         let file_path = tmp_dir.join("config_test_success.json");
@@ -63,6 +64,7 @@ mod tests {
     }
 
     #[test]
+    /// Prueba que la función `load_config` falla al intentar cargar un archivo JSON inválido.
     fn load_config_invalid_json_fails() {
         let tmp_dir = std::env::temp_dir();
         let file_path = tmp_dir.join("config_test_invalid.json");

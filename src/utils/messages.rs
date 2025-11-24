@@ -13,6 +13,7 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+/// Estación -> Subservidor: Envío de un lote de ventas offline acumuladas.
 pub struct MsgReportOfflineSalesBulk {
     pub station_id: u32,
     pub batch_id: OfflineBatchId,
@@ -27,12 +28,14 @@ pub struct MsgOfflineAck {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
+/// Estación -> Subservidor (TCP): Mensajes enviados hacia el subservidor.
 pub enum StationToSubserverMsg {
     PaymentRequest(MsgPaymentRequest),
     ReportOfflineSalesBulk(MsgReportOfflineSalesBulk),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+/// Subservidor -> Estación (TCP): Mensajes enviados hacia la estación.
 pub enum SubserverToStationMsg {
     PaymentResponse(MsgPaymentResponse),
     OfflineAck(MsgOfflineAck),
@@ -42,11 +45,14 @@ pub enum SubserverToStationMsg {
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Estación (cerebro) -> Subservidor (oreja): Envío de un lote de ventas offline acumuladas.
 pub struct ActMsgReportOfflineSalesBulk(pub MsgReportOfflineSalesBulk);
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Subservidor (oreja) -> Estación (cerebro): Confirmación de que el lote fue procesado.
 pub struct ActMsgOfflineAck(pub MsgOfflineAck);
+
 #[derive(Message, Serialize, Deserialize)]
 #[rtype(result = "()")]
 /// Admin -> Central (TCP envuelto): Solicitud para crear una nueva compañía con límite global inicial.
@@ -69,11 +75,15 @@ pub struct MsgAdminCreateCard {
 }
 
 #[derive(Message)]
-#[rtype(result = "Result<(HashMap<usize, CentralCompanyData>, HashMap<usize, CentralCardData>), ()>")]
+#[rtype(
+    result = "Result<(HashMap<usize, CentralCompanyData>, HashMap<usize, CentralCardData>), ()>"
+)]
+/// Mensaje interno: cargar el estado de la base de datos del CentralServer.
 pub struct MsgLoadDbState;
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Mensaje interno: persistir un evento de base de datos.
 pub struct MsgPersistEvent(pub DbEvent);
 
 #[derive(Message)]
@@ -82,12 +92,14 @@ pub struct MsgPersistEvent(pub DbEvent);
 pub struct ActMsgCentralForceReconnect(pub SocketAddr);
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+/// Central -> Subservidor (TCP): Propagación proactiva de la cache completa.
 pub struct MsgGlobalCacheBulkUpdate {
     pub all_cards: HashMap<usize, FullCardData>,
 }
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Mensaje interno: propagar actualización masiva de cache a la estación.
 pub struct ActMsgGlobalCacheBulkUpdate {
     pub msg_bulk: MsgGlobalCacheBulkUpdate,
 }
@@ -99,8 +111,8 @@ pub struct MsgAdminCreateResponse {
     pub message: String,
 }
 
-// Enviado por el Coordinador Regional a la Estación cuando cambia el líder
 #[derive(Serialize, Deserialize, Debug, Clone)]
+/// Central -> Subservidor / Admin: Notificación de nuevo líder y su dirección.
 pub struct MsgNewLeader {
     pub new_leader_id: u32,
     pub new_leader_addr: String,
@@ -108,9 +120,9 @@ pub struct MsgNewLeader {
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Timer interno: expiró el tiempo de espera para recibir respuesta del admin.
 pub struct ActMsgAdminCommandTimeout;
 
-//Enviado por el Vehículo (TCP) a la Estación (Listener)
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Vehículo -> Estación (TCP): Solicitud de carga de combustible.
 pub struct VehicleChargeRequest {
@@ -120,17 +132,18 @@ pub struct VehicleChargeRequest {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+/// Handshake estación indicando tipo de cliente al subservidor.
 pub enum StationListenerClientType {
     Vehicle,
     Coordinator(u32),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+/// Estación -> Subservidor (TCP): Handshake indicando tipo de cliente.
 pub struct MsgHandshakeStation {
     pub client_type: StationListenerClientType,
 }
 
-//Enviado por Estación al Vehículo (TCP)
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Estación -> Vehículo (TCP): Resultado de la solicitud de carga (aprobada / motivo rechazo).
 pub struct VehicleChargeResponse {
@@ -138,7 +151,6 @@ pub struct VehicleChargeResponse {
     pub reason: Option<String>,
 }
 
-//Mensaje interno para pedirle a un Pump que procese una solicitud de red.
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Estación (cerebro) -> Pump (actor): Procesar una solicitud entrante del vehículo.
@@ -177,7 +189,6 @@ pub enum CentralToAdminMsg {
     LeaderChanged(MsgNewLeader),
 }
 
-// task de STDIN -> Cerebro del admin
 #[derive(Message)]
 #[rtype(result = "()")]
 /// STDIN -> Administrator: Línea de comando ingresada por usuario.
@@ -186,13 +197,11 @@ pub struct ActMsgCliCommand {
     pub sender: oneshot::Sender<()>,
 }
 
-// oreja del admin -> Cerebro del admin
 #[derive(Message)]
 #[rtype(result = "()")]
 /// AdminConnection -> Administrator: Respuesta del servidor central ya deserializada.
 pub struct ActMsgAdminResponse(pub CentralToAdminMsg);
 
-// oreja del admin -> Cerebro del admin
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Señal: Conexión con servidor central establecida para administrador.
@@ -203,7 +212,6 @@ pub struct ActMsgAdminConnected;
 /// Señal: Conexión con servidor central perdida para administrador.
 pub struct ActMsgToAdminDisconnected;
 
-// Oreja (SubserverConnection) --> Cerebro (CentralServer)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// SubserverConnection -> CentralServer: Registro de subservidor (handshake interno Actix).
@@ -211,7 +219,7 @@ pub struct ActMsgRegisterSubserver {
     pub subserver_id: u32,
     pub tx: Sender<CentralToSubserverMsg>,
 }
-// Oreja (SubserverConnection) --> Cerebro (CentralServer)
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// SubserverConnection -> CentralServer: Señal de desconexión del subservidor.
@@ -221,36 +229,38 @@ pub struct ActMsgSubserverDisconnected {
 
 #[derive(Message)]
 #[rtype(result = "u64")]
+/// Mensaje interno: cargar el batch_id actual del almacenamiento offline.
 pub struct MsgLoadBatchId;
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Mensaje interno: guardar el batch_id actual en el almacenamiento offline.
 pub struct MsgSaveBatchId(pub u64);
 
 #[derive(Message)]
 #[rtype(result = "Result<(), String>")]
+/// Mensaje: Agregar una venta offline al almacenamiento persistente.
 pub struct MsgAppendSale {
     pub sale: OfflineSale,
 }
 
 #[derive(Message)]
 #[rtype(result = "Vec<OfflineSale>")]
+/// Mensaje: Cargar todas las ventas offline almacenadas.
 pub struct MsgLoadAll;
-
 
 #[derive(Message)]
 #[rtype(result = "Result<(), String>")]
+/// Mensaje: Actualizar el almacenamiento offline con un nuevo conjunto de ventas.
 pub struct MsgUpdateStorage {
     pub sales: Vec<OfflineSale>,
 }
 
-// Cerebro (CentralServer) --> Oreja (SubserverConnection)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// CentralServer -> SubserverConnection: Enviar mensaje TCP serializable hacia el subservidor.
 pub struct ActMsgSendToSubserver(pub CentralToSubserverMsg);
 
-// Oreja (AdminConnection) --> Cerebro (CentralServer)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// AdminConnection -> CentralServer: Registro de administrador conectado.
@@ -259,7 +269,6 @@ pub struct ActMsgRegisterAdmin {
     pub tx: Sender<CentralToAdminMsg>,
 }
 
-// Oreja (AdminConnection) --> Cerebro (CentralServer)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// AdminConnection -> CentralServer: Señal de desconexión del administrador.
@@ -267,20 +276,16 @@ pub struct ActMsgAdminDisconnected {
     pub admin_id: u32,
 }
 
-// Cerebro (CentralServer) --> Oreja (AdminConnection)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// CentralServer -> AdminConnection: Enviar respuesta TCP serializable al administrador.
 pub struct ActMsgSendToAdmin(pub CentralToAdminMsg);
 
-// Oreja (AdminConnection) --> Cerebro (CentralServer)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// AdminConnection -> CentralServer: Enviar request administrativo agrupado.
 pub struct ActMsgAdminRequest(pub AdminToCentralMsg);
 
-//oreja(subservidor) --> cerebro(subservidor)
-//envuelve la peticion TCP de validación de pago de una estación
 #[derive(Message)]
 #[rtype(result = "()")]
 /// StationConnection -> RegionalCoordinator: Solicitud de validación de venta online.
@@ -289,8 +294,6 @@ pub struct ActMsgStationPaymentRequest {
     pub request: MsgPaymentRequest,
 }
 
-//oreja (Subservidor) -> cerebro (Subservidor)
-//envuelve el reporte TCP de ventas offline de una Estación.
 #[derive(Message)]
 #[rtype(result = "()")]
 /// StationConnection -> RegionalCoordinator: Reporte de venta offline.
@@ -299,20 +302,18 @@ pub struct ActMsgStationOfflineSale {
     pub sale: OfflineSale,
 }
 
-// Cerebro (Subservidor) -> Oreja (StationConnection)
-//envía una respuesta serializada de vuelta a la estación.
 #[derive(Message)]
 #[rtype(result = "()")]
 /// RegionalCoordinator -> StationConnection: Enviar respuesta/ack serializable a estación.
 pub struct ActMsgSendToStation(pub SubserverToStationMsg);
 
-//oreja (subservidor) --> cerebro (subservidor)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// StationConnection/PeerConnection -> RegionalCoordinator: Señal de desconexión de estación.
 pub struct ActMsgStationDisconnected {
     pub station_id: u32,
 }
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Subservidor -> Central (TCP): Mensajes enviados hacia el servidor central.
 pub enum SubserverToCentralMsg {
@@ -349,7 +350,6 @@ pub struct MsgHandshakeSubserver {
     pub id: u32,
 }
 
-//oreja(subservidor) --> cerebro(subservidor)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// PeerConnection -> RegionalCoordinator: Mensaje de peer recibido (elección / ping / etc.).
@@ -358,7 +358,6 @@ pub struct ActMsgPeerMessage {
     pub msg: PeerToPeerMsg,
 }
 
-//cerebro(subservidor) --> oreja(subservidor)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// RegionalCoordinator -> PeerConnection: Enviar mensaje serializable a peer.
@@ -375,8 +374,6 @@ pub enum PeerToPeerMsg {
     ReadLoopFailed(),
 }
 
-/// Subservidor -> Subservidor
-/// Mensaje que indica que el tiempo de espera para recibir un OK ha expirado (elección Bully)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Timer interno: expiró el tiempo de espera para recibir OK en elección Bully.
@@ -484,6 +481,7 @@ pub struct MsgCoordinator {
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Timer interno: mensaje periódico para chequear estado de estaciones conectadas.
 pub struct ActMsgPeriodicStationCheck;
 
 #[derive(Message)]
@@ -493,12 +491,14 @@ pub struct ActMsgCentralConnected;
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Señal: conexión perdida con servidor central.
 pub struct ActMsgCentralDisconnected {
     pub central_id: usize,
 }
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// CentralServer -> SubserverConnection: Señal de desconexión del servidor central.
 pub struct ActMsgAdminCentralDisconnected {
     pub central_id: usize,
 }
@@ -508,7 +508,6 @@ pub struct ActMsgAdminCentralDisconnected {
 /// SubserverConnection -> RegionalCoordinator: Mensaje del central ya deserializado.
 pub struct ActMsgCentralMessage(pub CentralToSubserverMsg);
 
-//Subserver --> Central
 #[derive(Message)]
 #[rtype(result = "()")]
 /// RegionalCoordinator -> SubserverConnection: Enviar mensaje TCP agrupado al central.
@@ -520,13 +519,12 @@ pub struct ActMsgSendToCentral(pub SubserverToCentralMsg);
 pub struct ActMsgPeerDisconnected {
     pub peer_id: u32,
 }
-//surtidor --> vehicle
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Pump -> Vehicle: Venta completada; permite al vehículo cerrar interacción.
 pub struct MsgCompletedCharged;
 
-//surtidor --> estación
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Pump -> Estación: Solicita iniciar proceso de validación para una venta.
@@ -536,7 +534,6 @@ pub struct MsgAskForSale {
     pub pump_addr: Addr<Pump>,
 }
 
-//estación --> surtidor
 #[derive(Message, Deserialize)]
 #[rtype(result = "()")]
 /// Estación -> Pump: Decisión final (aprobada / motivo de rechazo).
@@ -544,51 +541,39 @@ pub struct MsgFinalDecision {
     pub approved: bool,
     pub reason: Option<String>,
 }
-//oreja(estación) --> Cerebro(estación)
-//envuelve la respuesta TCP en un mensaje actix
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// StationConnection -> Station: Respuesta de pago recibida del subservidor.
 pub struct ActMsgPaymentResponse(pub MsgPaymentResponse);
 
-//Oreja (Estación) -> Cerebro (Estación)
-//El Subservidor confirma la sincronización de un lote offline.
 #[derive(Message)]
 #[rtype(result = "()")]
 /// StationConnection -> Station: ACK de sincronización de lote offline.
 pub struct ActMsgSyncAck(pub MsgSyncAck);
 
-//oreja (Estación) -> cerebro (Estación)
-//Se pierde la conexión tcp con el Subservidor.
 #[derive(Message)]
 #[rtype(result = "()")]
 /// StationConnection -> Station: Señal de pérdida de conexión TCP con subservidor.
 pub struct MsgConnectionLost;
 
-//Oreja (Estación) -> Cerebro (Estación)
-//Se recupera la conexión tcp con el Subservidor.
 #[derive(Message)]
 #[rtype(result = "()")]
 /// StationConnection -> Station: Señal de reconexión TCP con subservidor.
 pub struct MsgConnectionRestored;
 
-//Oreja (Estación) -> Cerebro (Estación)
-//Cambia la dirección del subservidor líder (reconexión por cambio de líder)
 #[derive(Message)]
 #[rtype(result = "()")]
+/// RegionalCoordinator -> StationConnection: Notificación de nuevo líder subservidor.
 pub struct MsgUpdateSubserverAddr {
     pub new_addr: SocketAddr,
 }
 
-//Oreja (Subservidor) -> Cerebro (Subservidor)
-//Envuelve el reporte TCP de ventas offline de una Estación.
 #[derive(Message, Debug)]
 #[rtype(result = "MsgSyncAck")] // Devuelve el struct de red
 /// StationConnection -> RegionalCoordinator: Reporte offline que genera un ACK de retorno.
 pub struct ActMsgReportOfflineSale(pub MsgReportOfflineSale);
 
-//Estacion -> Subservidor (TCP)
-//Petición de validación para una venta online.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Estación -> Subservidor (TCP): Solicitud de validación de venta online.
 pub struct MsgPaymentRequest {
@@ -598,8 +583,6 @@ pub struct MsgPaymentRequest {
     pub transaction_id: u64,
 }
 
-//Subservidor -> Estación (TCP)
-//Respuesta a un MsgPaymentRequest.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Subservidor -> Estación (TCP): Respuesta a venta online con posible actualización de cache local.
 pub struct MsgPaymentResponse {
@@ -610,8 +593,6 @@ pub struct MsgPaymentResponse {
     pub cache_data: Option<StationCardCache>, //update de esa tarjeta
 }
 
-//Estacion -> Subservidor (TCP)
-//Envía un lote de ventas acumuladas mientras estaba offline.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Estación -> Subservidor (TCP): Reporte de una venta acumulada mientras estaba offline.
 pub struct MsgReportOfflineSale {
@@ -619,13 +600,13 @@ pub struct MsgReportOfflineSale {
     pub sale: OfflineSale,
 }
 
-//para admin (internos)
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Administrator (interno) -> CentralServer: Enviar solicitud de lock sobre recurso.
 pub struct MsgSendRequestLock {
     pub resource: LockedResource,
 }
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Administrator (interno) -> CentralServer: Solicitar actualización de límite.
@@ -639,16 +620,19 @@ pub struct MsgSendUpdateLimit {
 pub struct MsgSendReleaseLock {
     pub resource: LockedResource,
 }
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Administrator (interno) -> CentralServer: Pedir datos de compañía.
 pub struct MsgSendRequestData;
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Administrator: Notificación interna de lock concedido.
 pub struct MsgReceivedLockGranted {
     pub resource: LockedResource,
 }
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Administrator: Notificación interna de lock denegado con razón.
@@ -656,6 +640,7 @@ pub struct MsgReceivedLockDenied {
     pub resource: LockedResource,
     pub reason: String,
 }
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Administrator: Notificación interna de resultado de actualización de límite.
@@ -664,6 +649,7 @@ pub struct MsgReceivedUpdateResponse {
     pub success: bool,
     pub reason: Option<String>,
 }
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Administrator: Notificación interna con datos de compañía y tarjetas.
@@ -671,13 +657,12 @@ pub struct MsgReceivedDataResponse {
     pub company_data: CentralCompanyData,
     pub cards_data: HashMap<usize, CentralCardData>,
 }
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// Administrator: Señal interna de desconexión del servidor.
 pub struct MsgServerDisconnected;
 
-//subservidor -> Estacion (TCP)
-//ack de un MsgReportOfflineSale.
 #[derive(Message)]
 #[rtype(result = "()")]
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -687,11 +672,10 @@ pub struct MsgSyncAck {
     pub cache_data: Option<StationCardCache>, //devuelve cache actualizada
 }
 
-//Subservidor -> Servidor Central (TCP)
-//Reporte periódico de gastos (Bulk por Umbral o Timeout).
 #[derive(Message)]
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+/// Estación -> Subservidor (TCP): Reporte de bulk de ventas offline.
 pub struct MsgReportBulk {
     pub subserver_id: usize,
     pub bulk_id: BulkId,
@@ -699,6 +683,7 @@ pub struct MsgReportBulk {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+/// Subservidor -> Central (TCP): ACK de procesamiento de bulk.
 pub struct MsgBulkAck {
     pub subserver_id: u32,
     pub bulk_id: BulkId,
@@ -707,11 +692,9 @@ pub struct MsgBulkAck {
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Timer interno: se alcanzó el timeout para reintentar envío de bulk.
 pub struct ActMsgBulkRetry;
 
-//mensajes actix interno
-//oreja del subserver --> cerebro del subserver
-//una estación se conecta
 #[derive(Message)]
 #[rtype(result = "()")]
 /// StationConnection -> RegionalCoordinator: Registro de nueva estación conectada.
@@ -719,6 +702,7 @@ pub struct ActMsgRegisterStation {
     pub station_id: u32,
     pub tx: Sender<SubserverToStationMsg>,
 }
+
 #[derive(Message)]
 #[rtype(result = "()")]
 /// PeerConnection -> RegionalCoordinator: Registro de nuevo subservidor par conectado.
@@ -732,26 +716,25 @@ pub struct ActMsgRegisterPeer {
 /// Timer interno: se alcanzó el timeout de envío de bulk (dispara reporte).
 pub struct ActMsgBulkTimeout;
 
-/// Mensaje periódico para reintentar notificar a estaciones que no pudieron ser contactadas
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Timer interno: notificar estaciones para reintentar conexión al nuevo líder.
 pub struct ActMsgRetryNotifyStations;
 
-/// Registra estaciones que fallaron al ser notificadas sobre cambio de líder
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Agrega notificaciones fallidas a la lista
 pub struct ActMsgRegisterFailedNotifications {
     pub failed_stations: Vec<(usize, std::net::SocketAddr)>,
 }
 
-/// Agrega reintentos actualizados a la lista
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Agrega reintentos de notificaciones fallidas a la lista
 pub struct ActMsgAddRetries {
     pub retries: Vec<crate::regional_coord::coordinator::StationNotificationRetry>,
 }
 
-//Consulta síncrona para una venta en "Zona de Riesgo".
 #[derive(Message)]
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -764,8 +747,6 @@ pub struct MsgBalanceCheckQuery {
     pub amount_price: u64,
 }
 
-//Servidor Central -> Subservidor (TCP)
-//Respuesta a un MsgBalanceCheckQuery.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 /// Central -> Subservidor (TCP): Respuesta a consulta de balance con decisión y posibles datos nuevos.
 pub struct MsgBalanceCheckResponse {
@@ -777,8 +758,6 @@ pub struct MsgBalanceCheckResponse {
     pub updated_cache_data: Option<FullCardData>,
 }
 
-//Administrador -> Servidor Central (TCP)
-//Pide los datos de su compañía.
 #[derive(Message)]
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -789,16 +768,13 @@ pub struct MsgAdminRequestData {
     pub company_id: usize,
 }
 
-//Servidor Central -> Subservidor (TCP)
-//Propagación proactiva de un cambio de límite.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 /// Central -> Subservidor (TCP): Propagación proactiva de cambios de límites/cache de tarjeta.
 pub struct MsgGlobalCacheUpdate {
     pub card_id: usize,
     pub data: FullCardData,
 }
-//Servidor Central -> Administrador (TCP)
-//Respuesta a MsgAdminRequestData.
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 /// Central -> Admin (TCP): Respuesta de datos de compañía y tarjetas más advertencias.
 pub struct MsgAdminDataResponse {
@@ -807,7 +783,6 @@ pub struct MsgAdminDataResponse {
     pub warning: Option<String>,
 }
 
-//Administrador -> Servidor Central (TCP)
 #[derive(Message)]
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -818,14 +793,12 @@ pub struct MsgAdminRequestLock {
     pub resource: LockedResource,
 }
 
-//Servidor Central -> Administrador (TCP)
 #[derive(serde::Serialize, serde::Deserialize)]
 /// Central -> Admin (TCP): Lock concedido.
 pub struct MsgAdminLockGranted {
     pub resource: LockedResource,
 }
 
-//Servidor Central -> Administrador (TCP)
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 /// Central -> Admin (TCP): Lock denegado con razón.
 pub struct MsgAdminLockDenied {
@@ -833,7 +806,6 @@ pub struct MsgAdminLockDenied {
     pub reason: String,
 }
 
-//Administrador -> Servidor Central (TCP)
 #[derive(Message)]
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -845,7 +817,6 @@ pub struct MsgAdminUpdateLimit {
     pub new_limit: u64,
 }
 
-//Servidor Central -> Administrador (TCP)
 #[derive(Message)]
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -856,7 +827,6 @@ pub struct MsgAdminUpdateResponse {
     pub reason: Option<String>,
 }
 
-//Administrador -> Servidor Central (TCP)
 #[derive(Message)]
 #[rtype(result = "()")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -872,6 +842,7 @@ mod tests {
     use bincode;
 
     #[test]
+    /// Prueba de serialización y deserialización con bincode para VehicleChargeRequest.
     fn bincode_roundtrip_vehicle_charge_request() {
         let req = VehicleChargeRequest {
             card_id: 123,
@@ -890,6 +861,7 @@ mod tests {
     }
 
     #[test]
+    /// Prueba de serialización y deserialización con bincode para MsgPaymentRequest y MsgPaymentResponse.
     fn bincode_roundtrip_payment_req_resp() {
         let pr = MsgPaymentRequest {
             station_id: 9,
@@ -923,6 +895,7 @@ mod tests {
     }
 
     #[test]
+    /// Prueba de serialización y deserialización con bincode para los enums de mensajes.
     fn enum_wrappers_roundtrip() {
         let s2s = StationToSubserverMsg::PaymentRequest(MsgPaymentRequest {
             station_id: 1,

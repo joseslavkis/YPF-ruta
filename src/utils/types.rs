@@ -146,6 +146,7 @@ mod tests {
     use super::*;
 
     #[test]
+    /// Prueba que la conversión de CentralCardData a FullCardData funciona correctamente.
     fn converts_central_card_to_full_card() {
         let central = CentralCardData {
             company_id: 42,
@@ -166,6 +167,7 @@ mod tests {
     }
 
     #[test]
+    /// Prueba que la conversión de FullCardData a StationCardCache funciona correctamente.
     fn converts_full_card_to_station_cache() {
         let full = FullCardData {
             company_id: 7,
