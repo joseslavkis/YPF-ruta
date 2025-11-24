@@ -42,6 +42,7 @@ async fn main() {
     System::current().stop();
 }
 
+/// Extrae el mapa de configuración desde un archivo JSON.
 pub fn extract_config_map(file_name: String) -> HashMap<usize, ProcesoInfo> {
     match config::load_config(&file_name) {
         Ok(map) => map,

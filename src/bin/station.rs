@@ -32,6 +32,7 @@ async fn main() {
     start_station(station_id, subserver_addr, station_listen_addr, config_map).await;
 }
 
+/// Obtiene la información de la estación desde el mapa de configuración.
 fn get_station_info(
     config_map: &std::collections::HashMap<usize, ProcesoInfo>,
     station_id: u32,
@@ -48,6 +49,7 @@ fn get_station_info(
         })
 }
 
+/// Encuentra el Subservidor líder en el mapa de configuración.
 fn find_leader(
     config_map: &std::collections::HashMap<usize, ProcesoInfo>,
     station_id: u32,
@@ -68,6 +70,7 @@ fn find_leader(
     })
 }
 
+/// Parsea una dirección IP y puerto en un SocketAddr, manejando errores.
 fn parse_address(ip: &Ipv4Addr, port: u16, station_id: u32, description: &str) -> SocketAddr {
     format!("{}:{}", ip, port).parse().unwrap_or_else(|e| {
         eprintln!(
@@ -78,6 +81,7 @@ fn parse_address(ip: &Ipv4Addr, port: u16, station_id: u32, description: &str) -
     })
 }
 
+/// Inicia el actor de la estación y espera la señal de apagado.
 async fn start_station(
     station_id: u32,
     subserver_addr: SocketAddr,
@@ -98,6 +102,7 @@ async fn start_station(
     System::current().stop();
 }
 
+/// Extrae el ID de la estación y el nombre del archivo de configuración desde los argumentos de línea de comandos.
 fn extract_info() -> (u32, String) {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -115,6 +120,7 @@ fn extract_info() -> (u32, String) {
     (coord_id, file_name)
 }
 
+/// Extrae el mapa de configuración desde un archivo JSON.
 pub fn extract_config_map(file_name: String) -> HashMap<usize, ProcesoInfo> {
     match config::load_config(&file_name) {
         Ok(map) => map,

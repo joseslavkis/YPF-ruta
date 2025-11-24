@@ -61,6 +61,7 @@ async fn main() {
     }
 }
 
+/// Lee líneas de stdin en un bucle y las envía al actor Administrator.
 async fn read_stdin_loop(admin_addr: Addr<Administrator>) {
     let mut stdin = BufReader::new(io::stdin()).lines();
     print!("> ");
@@ -105,6 +106,7 @@ async fn read_stdin_loop(admin_addr: Addr<Administrator>) {
     }
 }
 
+/// Extrae los IDs del administrador y la compañía desde los argumentos de línea de comandos.
 pub fn extract_ids() -> (u32, u32) {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {

@@ -8,6 +8,7 @@ use tp_grupal_arustrados::utils::messages::{
 };
 use tp_grupal_arustrados::utils::types::Fuel;
 
+/// Encuentra la dirección de la estación en el mapa de configuración.
 fn find_station_addr(map: &HashMap<usize, ProcesoInfo>, station_id: usize) -> Option<SocketAddr> {
     map.get(&station_id)
         .filter(|info| info.role == "station")
@@ -52,6 +53,7 @@ async fn main() {
     run_vehicle_simulation(station_id, card_id, liters, station_addr).await;
 }
 
+/// Simula un vehículo que se conecta a una estación y solicita carga de combustible.
 async fn run_vehicle_simulation(
     station_id: usize,
     card_id: usize,
@@ -156,6 +158,7 @@ async fn run_vehicle_simulation(
     }
 }
 
+/// Extrae el ID de la estación y el nombre del archivo de configuración desde los argumentos de línea de comandos.
 fn extract_info(args: Vec<String>) -> (usize, usize, f64, String) {
     let station_id: usize = match args[1].parse() {
         Ok(id) => id,

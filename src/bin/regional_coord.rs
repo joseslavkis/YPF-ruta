@@ -41,6 +41,7 @@ async fn main() {
     System::current().stop();
 }
 
+/// Extrae el ID del coordinador regional y el nombre del archivo de configuración desde los argumentos de línea de comandos.
 fn extract_info() -> (u32, String) {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -58,6 +59,7 @@ fn extract_info() -> (u32, String) {
     (coord_id, file_name)
 }
 
+/// Extrae el mapa de configuración desde un archivo JSON.
 pub fn extract_config_map(file_name: String) -> HashMap<usize, ProcesoInfo> {
     match config::load_config(&file_name) {
         Ok(map) => map,
