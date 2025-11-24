@@ -50,6 +50,7 @@ impl CentralDatabase {
         }
     }
 
+    /// Agrega un evento al final del archivo de la base de datos.
     fn append_event(&self, event: &DbEvent) {
         if let Ok(json) = serde_json::to_string(event) {
             // Append asegura escritura atómica al final del archivo
@@ -65,6 +66,7 @@ impl CentralDatabase {
         }
     }
 
+    /// Reescribe completamente la base de datos en disco a partir del estado en memoria.
     fn overwrite_db(
         &self,
         companies: &HashMap<usize, CentralCompanyData>,
@@ -109,6 +111,7 @@ impl CentralDatabase {
         }
     }
 
+    /// Carga el estado de la base de datos desde el archivo, aplicando todos los eventos.
     fn load_state(
         &self,
     ) -> (
@@ -142,6 +145,7 @@ impl CentralDatabase {
         (companies, cards)
     }
 
+    /// Aplica un evento al estado en memoria.
     fn apply_event_in_memory(
         &self,
         companies: &mut HashMap<usize, CentralCompanyData>,
@@ -213,6 +217,7 @@ impl Actor for CentralDatabase {
 
 impl Handler<MsgPersistEvent> for CentralDatabase {
     type Result = ();
+    /// Maneja el mensaje agregando un evento al archivo de la base de datos.
     fn handle(&mut self, msg: MsgPersistEvent, _ctx: &mut Context<Self>) {
         self.append_event(&msg.0);
     }
@@ -226,6 +231,7 @@ impl Handler<MsgLoadDbState> for CentralDatabase {
         ),
         (),
     >;
+    /// Maneja el mensaje cargando el estado de la base de datos desde el archivo.
     fn handle(&mut self, _msg: MsgLoadDbState, _ctx: &mut Context<Self>) -> Self::Result {
         Ok(self.load_state())
     }
@@ -233,6 +239,7 @@ impl Handler<MsgLoadDbState> for CentralDatabase {
 
 #[derive(Message)]
 #[rtype(result = "()")]
+/// Mensaje: Reescribir completamente la base de datos en disco.
 pub struct MsgOverwriteDb {
     pub companies: HashMap<usize, CentralCompanyData>,
     pub cards: HashMap<usize, CentralCardData>,
@@ -240,6 +247,7 @@ pub struct MsgOverwriteDb {
 
 impl Handler<MsgOverwriteDb> for CentralDatabase {
     type Result = ();
+    /// Maneja el mensaje reescribiendo completamente la base de datos en disco.
     fn handle(&mut self, msg: MsgOverwriteDb, _ctx: &mut Context<Self>) {
         self.overwrite_db(&msg.companies, &msg.cards);
     }
