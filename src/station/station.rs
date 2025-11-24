@@ -688,11 +688,15 @@ impl Handler<MsgConnectionLost> for Station {
 impl Handler<MsgConnectionRestored> for Station {
     type Result = ();
     /// Maneja la restauración de conexión con el subservidor.
-    fn handle(&mut self, _msg: MsgConnectionRestored, _ctx: &mut Context<Self>) -> Self::Result {
+    fn handle(&mut self, _msg: MsgConnectionRestored, ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_online {
             self.is_online = true;
             println!("[Estación {}]: Conexión restaurada.", self.id);
-            self.try_send_pending_batch();
+            ctx.run_later(Duration::from_millis(500), |act, _ctx| {
+                if act.is_online {
+                    act.try_send_pending_batch();
+                }
+            });
         }
     }
 }

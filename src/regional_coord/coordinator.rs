@@ -1493,32 +1493,34 @@ impl Handler<ActMsgSendToCentral> for RegionalCoordinator {
 }
 impl Handler<ActMsgCentralConnected> for RegionalCoordinator {
     type Result = ();
-    /// Maneja la conexión exitosa al servidor central.
-    fn handle(&mut self, _msg: ActMsgCentralConnected, _ctx: &mut Context<Self>) -> Self::Result {
-        if !self.pending_risk_checks.is_empty() {
-            let pending: Vec<_> = self
-                .pending_risk_checks
-                .iter()
-                .map(|((station_id, t_id), req)| (*station_id, *t_id, req.clone()))
-                .collect();
+    /// Maneja la conexión exitosa con el servidor central.
+    fn handle(&mut self, _msg: ActMsgCentralConnected, ctx: &mut Context<Self>) -> Self::Result {
+        ctx.run_later(Duration::from_millis(500), |act, _ctx| {
+            if !act.pending_risk_checks.is_empty() {
+                let pending: Vec<_> = act
+                    .pending_risk_checks
+                    .iter()
+                    .map(|((station_id, t_id), req)| (*station_id, *t_id, req.clone()))
+                    .collect();
 
-            for (station_id, t_id, req) in pending {
-                self.send_to_leader(SubserverToCentralMsg::BalanceCheckQuery(
-                    MsgBalanceCheckQuery {
-                        subserver_id: self.id as u32,
-                        card_id: req.card_id,
-                        transaction_id: t_id,
-                        station_id,
-                        amount_price: req.amount_price,
-                    },
-                ));
+                for (station_id, t_id, req) in pending {
+                    act.send_to_leader(SubserverToCentralMsg::BalanceCheckQuery(
+                        MsgBalanceCheckQuery {
+                            subserver_id: act.id as u32,
+                            card_id: req.card_id,
+                            transaction_id: t_id,
+                            station_id,
+                            amount_price: req.amount_price,
+                        },
+                    ));
+                }
             }
-        }
-        if self.is_leader {
-            self.send_to_leader(SubserverToCentralMsg::Coordinator(MsgCoordinator {
-                leader_id: self.id as u32,
-            }));
-        }
+            if act.is_leader {
+                act.send_to_leader(SubserverToCentralMsg::Coordinator(MsgCoordinator {
+                    leader_id: act.id as u32,
+                }));
+            }
+        });
     }
 }
 
