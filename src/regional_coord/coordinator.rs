@@ -1166,13 +1166,33 @@ impl Handler<ActMsgCentralMessage> for RegionalCoordinator {
     fn handle(&mut self, msg: ActMsgCentralMessage, ctx: &mut Context<Self>) {
         match msg.0 {
             CentralToSubserverMsg::BalanceCheckResponse(resp) => {
-                if let Some(cache) = &resp.updated_cache_data {
-                    self.card_cache.insert(resp.card_id, cache.clone());
+                if let Some(new_data) = &resp.updated_cache_data {
+                    let metric_before = self.card_cache.get(&resp.card_id)
+                        .map(|c| c.last_known_global_spent + c.hard_limit_price)
+                        .unwrap_or(0);
+
+                    let metric_after = new_data.last_known_global_spent + new_data.hard_limit_price;
+                    
+                    let delta = metric_after.abs_diff(metric_before);
+
+                    self.card_cache.insert(resp.card_id, new_data.clone());
+
+                    self.station_broadcast_accumulator += delta as usize;
+                    
+                    println!("[Coord {}] Pago online procesado (Card {}). Delta: {}. Acumulador: {}/{}", 
+                        self.id, resp.card_id, delta, self.station_broadcast_accumulator, STATION_BROADCAST_THRESHOLD);
+
+                    if self.station_broadcast_accumulator >= STATION_BROADCAST_THRESHOLD {
+                        println!("[Coord {}] Umbral superado por pago online. Propagando caché.", self.id);
+                        self.update_stations_cache();
+                    }
                 }
+
                 println!(
                     "[Coord {}] Respuesta de balance recibida para tarjeta {}: aprobado={}",
                     self.id, resp.card_id, resp.approved
                 );
+
                 if let Some(tx) = self.active_stations.get(&resp.station_id) {
                     self.pending_risk_checks
                         .remove(&(resp.station_id, resp.transaction_id));

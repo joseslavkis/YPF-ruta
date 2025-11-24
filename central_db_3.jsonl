@@ -1,5 +1,0 @@
-{"CompanyCreated":{"id":1,"limit":2000000}}
-{"CardCreated":{"id":100,"company_id":1,"limit":20000}}
-{"CardCreated":{"id":101,"company_id":1,"limit":20000}}
-{"CardCreated":{"id":102,"company_id":1,"limit":20000}}
-{"CardLimitUpdated":{"id":100,"new_limit":2000}}
