@@ -947,9 +947,7 @@ impl Handler<ActMsgRegisterStation> for RegionalCoordinator {
 impl Handler<ActMsgPeriodicStationCheck> for RegionalCoordinator {
     type Result = ();
     fn handle(&mut self, _msg: ActMsgPeriodicStationCheck, ctx: &mut Context<Self>) -> Self::Result {
-        // Solo si soy líder me preocupo por conectar a las estaciones
         if self.is_leader {
-            // Buscar todas las estaciones en el mapa de configuración
             let all_stations: Vec<(usize, SocketAddr)> = self.map.iter()
                 .filter(|(_, info)| info.role == "station")
                 .filter_map(|(id, info)| {
@@ -958,9 +956,7 @@ impl Handler<ActMsgPeriodicStationCheck> for RegionalCoordinator {
                 .collect();
 
             for (sid, addr) in all_stations {
-                // Si NO está conectada activamente
                 if !self.active_stations.contains_key(&(sid as u32)) {
-                    // Y NO está ya en la cola de reintentos pendiente
                     if !self.pending_station_notifications.iter().any(|r| r.station_id == sid) {
                         println!("[Coord. {}] Heartbeat: Estación {} desconectada. Agregando a cola de conexión.", self.id, sid);
                         self.pending_station_notifications.push(StationNotificationRetry::new(sid, addr));
@@ -969,7 +965,6 @@ impl Handler<ActMsgPeriodicStationCheck> for RegionalCoordinator {
             }
         }
 
-        // Re-programar el chequeo en 10 segundos
         ctx.run_later(Duration::from_secs(10), |_, ctx| {
             ctx.address().do_send(ActMsgPeriodicStationCheck);
         });
@@ -1114,6 +1109,7 @@ impl Handler<ActMsgStationPaymentRequest> for RegionalCoordinator {
         if let Some(card_cache) = self.card_cache.get_mut(&req.card_id) {
             let unreported = self.unreported_spent.get(&req.card_id).unwrap_or(&0);
             let estimated = card_cache.last_known_global_spent + unreported + req.amount_price;
+            println!("[Coord. {}] Evaluando pago localmente: total estimado {}", self.id, estimated);
             if estimated < card_cache.soft_limit_price {
                 *self.unreported_spent.entry(req.card_id).or_insert(0) += req.amount_price;
                 if let Some(conn) = self.active_stations.get(&msg.station_id) {
