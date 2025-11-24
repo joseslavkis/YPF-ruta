@@ -5,7 +5,7 @@ use actix::prelude::*;
 use std::fs;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
-use crate::utils::messages::{MsgLoadAll, MsgUpdateStorage};
+use crate::utils::messages::{MsgLoadAll, MsgLoadBatchId, MsgSaveBatchId, MsgUpdateStorage};
 
 
 /// Actor que maneja la persistencia de ventas offline en un archivo JSON.
@@ -13,6 +13,7 @@ use crate::utils::messages::{MsgLoadAll, MsgUpdateStorage};
 pub struct OfflineStorage {
     station_id: u32,
     file_path: PathBuf,
+    state_file_path: PathBuf,
 }
 
 impl OfflineStorage {
@@ -22,9 +23,26 @@ impl OfflineStorage {
     /// `offline_sales_station_{station_id}.json`.
     pub fn new(station_id: u32) -> Self {
         let file_path = PathBuf::from(format!("offline_sales_station_{}.json", station_id));
+        let state_file_path = PathBuf::from(format!("station_state_{}.json", station_id));
         Self {
             station_id,
             file_path,
+            state_file_path,
+        }
+    }
+
+    fn load_batch_id(&self) -> u64 {
+        if let Ok(content) = fs::read_to_string(&self.state_file_path) {
+            if let Ok(id) = serde_json::from_str::<u64>(&content) {
+                return id;
+            }
+        }
+        1
+    }
+
+    fn save_batch_id(&self, id: u64) {
+        if let Ok(json) = serde_json::to_string(&id) {
+            let _ = fs::write(&self.state_file_path, json);
         }
     }
 
@@ -119,6 +137,20 @@ impl Handler<MsgLoadAll> for OfflineStorage {
 
     fn handle(&mut self, _msg: MsgLoadAll, _ctx: &mut Context<Self>) -> Self::Result {
         self.load_sales()
+    }
+}
+
+impl Handler<MsgLoadBatchId> for OfflineStorage {
+    type Result = u64;
+    fn handle(&mut self, _msg: MsgLoadBatchId, _ctx: &mut Context<Self>) -> Self::Result {
+        self.load_batch_id()
+    }
+}
+
+impl Handler<MsgSaveBatchId> for OfflineStorage {
+    type Result = ();
+    fn handle(&mut self, msg: MsgSaveBatchId, _ctx: &mut Context<Self>) {
+        self.save_batch_id(msg.0);
     }
 }
 

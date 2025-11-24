@@ -220,6 +220,14 @@ pub struct ActMsgSubserverDisconnected {
 }
 
 #[derive(Message)]
+#[rtype(result = "u64")]
+pub struct MsgLoadBatchId;
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSaveBatchId(pub u64);
+
+#[derive(Message)]
 #[rtype(result = "Result<(), String>")]
 pub struct MsgAppendSale {
     pub sale: OfflineSale,
