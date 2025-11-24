@@ -460,7 +460,9 @@ impl Handler<ActMsgAdminResponse> for Administrator {
 
 impl Handler<ActMsgAdminConnected> for Administrator {
     type Result = ();
-    fn handle(&mut self, _msg: ActMsgAdminConnected, _ctx: &mut Context<Self>) {}
+    fn handle(&mut self, _msg: ActMsgAdminConnected, _ctx: &mut Context<Self>) {
+        println!("[Admin {}] Conectado a un servidor central.", self.id);
+    }
 }
 
 /// Lanza un conector dedicado para comunicarse con un servidor central.
