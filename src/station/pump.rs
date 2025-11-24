@@ -203,6 +203,7 @@ mod tests {
     }
 
     #[actix_rt::test]
+    /// Prueba que un nuevo surtidor inicia en estado Idle con cola vacía.
     async fn pump_new_initial_state() {
         let station = make_station();
         let pump = Pump::new(0, station);
@@ -211,6 +212,7 @@ mod tests {
     }
 
     #[actix_rt::test]
+    /// Prueba que una solicitud cuando el surtidor está Idle se procesa inmediatamente y aprueba offline.
     async fn handle_request_when_idle_processes_immediately_and_approves_offline() {
         let station = make_station(); // Station starts offline -> aprueba todo
         let pump_addr = Pump::new(0, station.clone()).start();
@@ -238,6 +240,7 @@ mod tests {
     }
 
     #[actix_rt::test]
+    /// Prueba que una segunda solicitud mientras el surtidor está ocupado se encola y se procesa después.
     async fn second_request_is_enqueued_then_processed_after_first_decision() {
         let station = make_station();
         let pump_addr = Pump::new(0, station.clone()).start();
@@ -297,6 +300,7 @@ mod tests {
     }
 
     #[actix_rt::test]
+    /// Prueba que un MsgFinalDecision enviado cuando el surtidor está Idle es ignorado.
     async fn final_decision_ignored_if_idle() {
         let station = make_station();
         let pump_addr = Pump::new(0, station).start();
