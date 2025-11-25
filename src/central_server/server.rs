@@ -41,7 +41,7 @@ impl Actor for CentralServer {
         self.db_addr
             .send(MsgLoadDbState)
             .into_actor(self)
-            .map(|res, act, ctx| {
+            .map(|res, act, _ctx| {
                 match res {
                     Ok(Ok((companies, cards))) => {
                         act.all_companies = companies;
@@ -56,7 +56,6 @@ impl Actor for CentralServer {
                     Ok(Err(_)) => eprintln!("[Central {}] Error interno cargando DB", act.id),
                     Err(e) => eprintln!("[Central {}] Error de comunicación con DB: {}", act.id, e),
                 }
-                act.launch_network_services(ctx);
             })
             .then(|_, act, _| {
                 act.db_addr.send(MsgLoadStateVersion).into_actor(act)
