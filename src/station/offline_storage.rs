@@ -258,7 +258,20 @@ mod tests {
         let is_empty = storage.send(MsgIsEmpty).await.unwrap();
         assert!(!is_empty);
 
-        // Verificar que ahora está vacío
+        // Leer todas las ventas y verificar contenido
+        let ventas = storage.send(MsgLoadAll).await.unwrap();
+        assert_eq!(ventas.len(), 2);
+        assert!(ventas.iter().any(|s| s.card_id == sale1.card_id && s.timestamp == sale1.timestamp));
+        assert!(ventas.iter().any(|s| s.card_id == sale2.card_id && s.timestamp == sale2.timestamp));
+
+        // Consumir (vaciar) usando MsgUpdateStorage con lista vacía
+        storage
+            .send(MsgUpdateStorage { sales: vec![] })
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Ahora sí debe estar vacío
         let is_empty_after = storage.send(MsgIsEmpty).await.unwrap();
         assert!(is_empty_after);
 

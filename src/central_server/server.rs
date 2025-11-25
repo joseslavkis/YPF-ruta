@@ -2135,9 +2135,9 @@ mod tests {
         }
     }
 
-    #[test]
+    #[actix_rt::test]
     /// Prueba la aplicación de mensajes de replicación completos e incrementales.
-    fn apply_replication_full_and_incrementals() {
+    async fn apply_replication_full_and_incrementals() {
         let mut map = HashMap::new();
         map.insert(1, mk_proc(1, "central_server", 18001));
         let mut cs = CentralServer::new(1, map).unwrap();
