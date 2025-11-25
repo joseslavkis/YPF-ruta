@@ -27,6 +27,22 @@ pub struct MsgOfflineAck {
     pub batch_id: OfflineBatchId,
 }
 
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Reescribir completamente la base de datos en disco.
+pub struct MsgOverwriteDb {
+    pub companies: HashMap<usize, CentralCompanyData>,
+    pub cards: HashMap<usize, CentralCardData>,
+}
+
+#[derive(Message)]
+#[rtype(result = "u64")]
+pub struct MsgLoadStateVersion;
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSaveStateVersion(pub u64);
+
 #[derive(Serialize, Deserialize, Debug)]
 /// Estación -> Subservidor (TCP): Mensajes enviados hacia el subservidor.
 pub enum StationToSubserverMsg {

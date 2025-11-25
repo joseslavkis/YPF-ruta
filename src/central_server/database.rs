@@ -1,4 +1,4 @@
-use crate::utils::messages::{MsgLoadDbState, MsgPersistEvent};
+pub(crate) use crate::utils::messages::{MsgLoadDbState, MsgOverwriteDb, MsgPersistEvent, MsgSaveStateVersion};
 use crate::utils::types::{CentralCardData, CentralCompanyData};
 use actix::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use crate::utils::messages::MsgLoadStateVersion;
 
 /// Eventos de dominio que modifican el estado del servidor central.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -40,6 +41,7 @@ pub enum DbEvent {
 pub struct CentralDatabase {
     server_id: usize,
     file_path: PathBuf,
+    state_file_path: PathBuf,
 }
 
 impl CentralDatabase {
@@ -47,6 +49,22 @@ impl CentralDatabase {
         Self {
             server_id,
             file_path: PathBuf::from(format!("central_db_{}.jsonl", server_id)),
+            state_file_path: PathBuf::from(format!("central_state_{}.json", server_id)),
+        }
+    }
+
+    fn load_version(&self) -> u64 {
+        if let Ok(content) = fs::read_to_string(&self.state_file_path) {
+            if let Ok(ver) = serde_json::from_str::<u64>(&content) {
+                println!("[DB {}] Versión de estado restaurada: {}", self.server_id, ver);
+                return ver;
+            }
+        }
+        0
+    }
+    fn save_version(&self, version: u64) {
+        if let Ok(json) = serde_json::to_string(&version) {
+            let _ = fs::write(&self.state_file_path, json);
         }
     }
 
@@ -235,12 +253,20 @@ impl Handler<MsgLoadDbState> for CentralDatabase {
     }
 }
 
-#[derive(Message)]
-#[rtype(result = "()")]
-/// Mensaje: Reescribir completamente la base de datos en disco.
-pub struct MsgOverwriteDb {
-    pub companies: HashMap<usize, CentralCompanyData>,
-    pub cards: HashMap<usize, CentralCardData>,
+
+
+impl Handler<MsgSaveStateVersion> for CentralDatabase {
+    type Result = ();
+    fn handle(&mut self, msg: MsgSaveStateVersion, _ctx: &mut Context<Self>) {
+        self.save_version(msg.0);
+    }
+}
+
+impl Handler<MsgLoadStateVersion> for CentralDatabase {
+    type Result = u64;
+    fn handle(&mut self, _msg: MsgLoadStateVersion, _ctx: &mut Context<Self>) -> Self::Result {
+        self.load_version()
+    }
 }
 
 impl Handler<MsgOverwriteDb> for CentralDatabase {

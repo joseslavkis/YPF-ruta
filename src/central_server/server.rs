@@ -56,7 +56,17 @@ impl Actor for CentralServer {
                     Ok(Err(_)) => eprintln!("[Central {}] Error interno cargando DB", act.id),
                     Err(e) => eprintln!("[Central {}] Error de comunicación con DB: {}", act.id, e),
                 }
-                // Lanzar servicios de red SOLO después de cargar datos
+                act.launch_network_services(ctx);
+            })
+            .then(|_, act, _| {
+                act.db_addr.send(MsgLoadStateVersion).into_actor(act)
+            })
+            .map(|res, act, ctx| {
+                if let Ok(ver) = res {
+                    act.state_version = ver;
+                    println!("[Central {}] Versión inicial establecida en: {}", act.id, ver);
+                }
+
                 act.launch_network_services(ctx);
             })
             .wait(ctx);
@@ -105,6 +115,11 @@ impl CentralServer {
                     .ok()
             })
     }
+    fn next_version(&mut self) -> u64 {
+        self.state_version += 1;
+        self.db_addr.do_send(MsgSaveStateVersion(self.state_version));
+        self.state_version
+    }
 
     /// Lanza los servicios de red del servidor central.
     fn launch_network_services(&self, ctx: &mut Context<Self>) {
@@ -128,8 +143,6 @@ impl CentralServer {
             return;
         }
 
-        // 2. Iniciar conectores P2P hacia peers con ID menor (Topología Bully)
-        // Se conecta solo a los de ID menor para evitar conexiones duplicadas (el de ID mayor acepta).
         let self_id = self.id;
         let cerebro_addr = ctx.address();
 
@@ -150,7 +163,6 @@ impl CentralServer {
             }
         }
 
-        // 3. Programar el inicio de la elección si no hay líder tras 5 segundos
         ctx.run_later(std::time::Duration::from_secs(5), |act, ctx| {
             if act.leader_id.is_none() {
                 println!(
@@ -234,7 +246,6 @@ impl CentralServer {
                 req.company_id, req.global_limit
             );
             println!("[Central {}] {}", self.id, message);
-            // Replicación líder
             let ver = self.next_version();
             self.replicate_if_leader(CentralReplicationMsg::ApplyCompanyCreate {
                 version: ver,
@@ -376,7 +387,6 @@ impl CentralServer {
             "[Central {}] Tarjeta {} creada para Compañía {}.",
             self.id, req.card_id, req.company_id
         );
-        // Replicación líder
         let ver = self.next_version();
         self.replicate_if_leader(CentralReplicationMsg::ApplyCardCreate {
             version: ver,
@@ -883,7 +893,6 @@ impl CentralServer {
             }
         }
 
-        // CLAVE: Solo hacer snapshot si ya tengo datos reales
         if self.state_version > 0 || !self.all_companies.is_empty() || !self.all_cards.is_empty() {
             println!(
                 "[Central {}] Tengo estado válido (v{}), enviando snapshot a followers...",
@@ -947,12 +956,6 @@ impl CentralServer {
         }
     }
 
-    /// Obtiene la siguiente versión de estado.
-    fn next_version(&mut self) -> u64 {
-        self.state_version += 1;
-        self.state_version
-    }
-
     /// Replica un mensaje de replicación a todos los peers si este servidor es líder.
     fn replicate_if_leader(&self, msg: CentralReplicationMsg) {
         if !self.is_leader {
@@ -977,8 +980,8 @@ impl CentralServer {
                 cards,
                 locked,
             } => {
-                if version >= self.state_version {
-                    self.state_version = version;
+                if version >= self.state_version || (self.state_version == 0 && !companies.is_empty()) {                    self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                     self.all_companies = companies;
                     self.all_cards = cards;
                     self.locked_resources = locked;
@@ -990,6 +993,21 @@ impl CentralServer {
                         companies: self.all_companies.clone(),
                         cards: self.all_cards.clone(),
                     });
+                    if self.is_leader {
+                        println!("[Central {}] Propagando estado recuperado a Subservers...", self.id);
+
+                        let mut all_cards_map: HashMap<usize, FullCardData> = HashMap::new();
+                        for (card_id, card_data) in &self.all_cards {
+                            all_cards_map.insert(*card_id, card_data.clone().into());
+                        }
+                        let bulk_msg = CentralToSubserverMsg::GlobalCacheBulkUpdate(MsgGlobalCacheBulkUpdate {
+                            all_cards: all_cards_map,
+                        });
+
+                        for tx in self.active_subservers.values() {
+                            let _ = tx.try_send(bulk_msg.clone());
+                        }
+                    }
                 }
             }
             CentralReplicationMsg::ApplyCompanyCreate {
@@ -999,6 +1017,7 @@ impl CentralServer {
             } => {
                 if version > self.state_version {
                     self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                     self.db_addr
                         .do_send(MsgPersistEvent(DbEvent::CompanyCreated {
                             id: company_id,
@@ -1021,6 +1040,7 @@ impl CentralServer {
             } => {
                 if version > self.state_version {
                     self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                     self.db_addr.do_send(MsgPersistEvent(DbEvent::CardCreated {
                         id: card_id,
                         company_id,
@@ -1047,6 +1067,7 @@ impl CentralServer {
             } => {
                 if version > self.state_version {
                     self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                     self.db_addr
                         .do_send(MsgPersistEvent(DbEvent::CompanyLimitUpdated {
                             id: company_id,
@@ -1064,6 +1085,7 @@ impl CentralServer {
             } => {
                 if version > self.state_version {
                     self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                     self.db_addr
                         .do_send(MsgPersistEvent(DbEvent::CardLimitUpdated {
                             id: card_id,
@@ -1079,6 +1101,7 @@ impl CentralServer {
             CentralReplicationMsg::ApplyBulkSpend { version, bulks } => {
                 if version > self.state_version {
                     self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                 }
                 for (card_id, amount) in bulks {
                     if let Some(card) = self.all_cards.get_mut(&card_id) {
@@ -1094,6 +1117,7 @@ impl CentralServer {
             CentralReplicationMsg::ReleaseLock { version, resource } => {
                 if version > self.state_version {
                     self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                 }
                 self.locked_resources.remove(&resource);
             }
@@ -1104,19 +1128,17 @@ impl CentralServer {
             } => {
                 if version > self.state_version {
                     self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                 }
                 self.locked_resources.insert(resource, owner_admin);
             }
             CentralReplicationMsg::RequestFullSnapshot { server_id } => {
-                // Cualquier nodo con estado puede responder
                 println!(
                     "[Central {}] Recibida petición de snapshot de peer {}",
                     self.id, server_id
                 );
 
-                // Solo respondemos si tenemos un estado razonablemente actualizado
-                // (puedes ser más estricto: solo si state_version > 0)
-                if self.state_version > 0 && !self.all_companies.is_empty() {
+                if self.state_version > 0 || !self.all_companies.is_empty() {
                     let snapshot = CentralPeerWireMsg::Repl(CentralReplicationMsg::FullSnapshot {
                         version: self.state_version,
                         companies: self.all_companies.clone(),
@@ -1124,7 +1146,6 @@ impl CentralServer {
                         locked: self.locked_resources.clone(),
                     });
 
-                    // Enviar DIRECTAMENTE al peer que lo pidió
                     if let Some(tx) = self.active_peers.get(&(server_id as u32)) {
                         let _ = tx.try_send(snapshot);
                         println!(
@@ -1604,7 +1625,6 @@ impl Handler<ActMsgRegisterCentralPeer> for CentralServer {
             self.id, msg.peer_id
         );
         self.active_peers.insert(msg.peer_id, msg.tx);
-        // Si no hay líder conocido, iniciar elección pequeña tras breve delay
         if self.leader_id.is_none() {
             ctx.run_later(std::time::Duration::from_millis(200), |act, ctx| {
                 if act.leader_id.is_none() {

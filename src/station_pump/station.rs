@@ -792,7 +792,7 @@ mod tests {
     fn make_station() -> Addr<Station> {
         let sub_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let listen_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        Station::new(42, sub_addr, listen_addr, HashMap::new()).start()
+        Station::new(42, sub_addr, listen_addr).start()
     }
 
     #[actix_rt::test]
@@ -800,7 +800,7 @@ mod tests {
     async fn station_new_initial_state() {
         let sub_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 55555));
         let listen_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 55556));
-        let st = Station::new(7, sub_addr, listen_addr, HashMap::new());
+        let st = Station::new(7, sub_addr, listen_addr);
         assert!(!st.is_online);
         assert_eq!(st.pump_addrs.len(), 0);
         assert_eq!(st.pending_requests.len(), 0);
