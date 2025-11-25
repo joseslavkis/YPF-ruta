@@ -1,14 +1,18 @@
-use std::cmp::min;
-use crate::config::ProcesoInfo;
-use crate::station::offline_storage::{
-    MsgAppendSale, OfflineStorage
+use crate::station_pump::offline_storage::{MsgAppendSale, OfflineStorage};
+use crate::station_pump::pump::Pump;
+use crate::utils::messages::{
+    ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse,
+    ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored,
+    MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgLoadAll, MsgLoadBatchId,
+    MsgPaymentRequest, MsgReportOfflineSalesBulk, MsgSaveBatchId, MsgUpdateStorage,
+    MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg,
+    SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse,
 };
-use crate::station::pump::Pump;
-use crate::utils::messages::{ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse, ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored, MsgFinalDecision, MsgHandshakeStation, MsgHandshakeSubserver, MsgLoadAll, MsgLoadBatchId, MsgPaymentRequest, MsgReportOfflineSalesBulk, MsgSaveBatchId, MsgUpdateStorage, MsgUpdateSubserverAddr, StationListenerClientType, StationToSubserverMsg, SubserverToStationMsg, VehicleChargeRequest, VehicleChargeResponse};
 use crate::utils::types::{OfflineBatchId, OfflineSale, StationCardCache, SubserverClientType};
 use actix::prelude::*;
 use bincode;
 use rand::Rng;
+use std::cmp::min;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -16,8 +20,8 @@ use std::vec;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, Receiver, Sender};
-use tokio::sync::{oneshot, Notify};
 use tokio::sync::RwLock as TokioRwLock;
+use tokio::sync::{oneshot, Notify};
 use tokio::time::{sleep, Duration};
 
 const NUM_PUMPS: usize = 4;
@@ -27,10 +31,8 @@ pub struct Station {
     id: u32,
     subserver_addr: Arc<TokioRwLock<SocketAddr>>,
     listen_addr: SocketAddr,
-    map: HashMap<usize, ProcesoInfo>,
     is_online: bool,
     offline_buffer: Vec<OfflineSale>,
-    current_offline_session_spent: HashMap<usize, u64>,
     card_cache: HashMap<usize, StationCardCache>,
     transaction_counter: u64,
     pending_requests: HashMap<u64, Addr<Pump>>,
@@ -48,7 +50,6 @@ impl Station {
         id: u32,
         subserver_addr: SocketAddr,
         listen_addr: SocketAddr,
-        map: HashMap<usize, ProcesoInfo>,
     ) -> Self {
         let offline_storage = OfflineStorage::new(id).start();
 
@@ -56,10 +57,8 @@ impl Station {
             id,
             subserver_addr: Arc::new(TokioRwLock::new(subserver_addr)),
             listen_addr,
-            map,
             is_online: false,
             offline_buffer: vec![],
-            current_offline_session_spent: HashMap::new(),
             card_cache: HashMap::new(),
             transaction_counter: 0,
             pending_requests: HashMap::new(),
@@ -71,12 +70,14 @@ impl Station {
             reconnect_notify: Arc::new(Notify::new()),
         }
     }
+    /// Intenta enviar un batch de ventas offline almacenadas si no hay uno pendiente.
     fn try_send_pending_batch(&mut self) {
         if !self.offline_buffer.is_empty() && self.pending_ack_buffer.is_none() {
             let batch_id = self.batch_id_counter;
             self.batch_id_counter += 1;
 
-            self.offline_storage.do_send(MsgSaveBatchId(self.batch_id_counter));
+            self.offline_storage
+                .do_send(MsgSaveBatchId(self.batch_id_counter));
 
             let sales_to_send = std::mem::take(&mut self.offline_buffer);
 
@@ -101,7 +102,10 @@ impl Station {
                         let _ = tx.try_send(payload);
                     }
                     Err(e) => {
-                        println!("[Estación {}]: Error serializando BULK offline: {}", self.id, e);
+                        println!(
+                            "[Estación {}]: Error serializando BULK offline: {}",
+                            self.id, e
+                        );
                         if let Some((_, ventas)) = self.pending_ack_buffer.take() {
                             self.offline_buffer.splice(0..0, ventas);
                         }
@@ -126,12 +130,17 @@ impl Actor for Station {
         let storage = self.offline_storage.clone();
         println!("[Estación {}] Recuperando ventas persistidas...", self.id);
 
-        storage.send(MsgLoadAll)
+        storage
+            .send(MsgLoadAll)
             .into_actor(self)
             .map(|res, act, _ctx| {
                 if let Ok(sales) = res {
                     if !sales.is_empty() {
-                        println!("[Estación {}] Recuperadas {} ventas del disco.", act.id, sales.len());
+                        println!(
+                            "[Estación {}] Recuperadas {} ventas del disco.",
+                            act.id,
+                            sales.len()
+                        );
                         act.offline_buffer.extend(sales);
                     }
                 }
@@ -139,7 +148,8 @@ impl Actor for Station {
             .wait(ctx);
 
         let storage2 = self.offline_storage.clone();
-        storage2.send(MsgLoadBatchId)
+        storage2
+            .send(MsgLoadBatchId)
             .into_actor(self)
             .map(|res, act, _ctx| {
                 if let Ok(id) = res {
@@ -158,7 +168,14 @@ impl Actor for Station {
         let notify_clone = self.reconnect_notify.clone();
 
         actix::spawn(async move {
-            launch_station_ear(station_id, self_addr, subserver_addr_clone, rx, notify_clone).await;
+            launch_station_ear(
+                station_id,
+                self_addr,
+                subserver_addr_clone,
+                rx,
+                notify_clone,
+            )
+            .await;
         });
 
         let station_id_clone = self.id;
@@ -174,11 +191,12 @@ impl Actor for Station {
                 self_addr_clone,
                 subserver_addr_shared_clone,
             )
-                .await;
+            .await;
         });
     }
 }
 
+/// Lanza el listener TCP de la estación para aceptar conexiones entrantes de vehículos y coordinadores.
 async fn launch_station_listener(
     station_id: u32,
     listen_addr: SocketAddr,
@@ -189,31 +207,51 @@ async fn launch_station_listener(
     let listener = match TcpListener::bind(listen_addr).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[Estación {} Listener]: Error al bindear en {}: {}", station_id, listen_addr, e);
+            eprintln!(
+                "[Estación {} Listener]: Error al bindear en {}: {}",
+                station_id, listen_addr, e
+            );
             return;
         }
     };
 
-    println!("[Estación {} Listener]: Escuchando en {}", station_id, listen_addr);
+    println!(
+        "[Estación {} Listener]: Escuchando en {}",
+        station_id, listen_addr
+    );
 
     loop {
         match listener.accept().await {
             Ok((stream, peer_addr)) => {
-                println!("[Estación {} Listener]: Nueva conexión desde {}", station_id, peer_addr);
+                println!(
+                    "[Estación {} Listener]: Nueva conexión desde {}",
+                    station_id, peer_addr
+                );
                 let pumps = pump_addrs.clone();
                 let station_addr_clone = station_addr.clone();
                 let subserver_addr_clone = subserver_addr.clone();
                 actix::spawn(async move {
-                    handle_incoming_connection(station_id, stream, pumps, station_addr_clone, subserver_addr_clone).await;
+                    handle_incoming_connection(
+                        station_id,
+                        stream,
+                        pumps,
+                        station_addr_clone,
+                        subserver_addr_clone,
+                    )
+                    .await;
                 });
             }
             Err(e) => {
-                eprintln!("[Estación {} Listener]: Error al aceptar conexión: {}", station_id, e);
+                eprintln!(
+                    "[Estación {} Listener]: Error al aceptar conexión: {}",
+                    station_id, e
+                );
             }
         }
     }
 }
 
+/// Maneja una conexión entrante, identificando el tipo de cliente y delegando al manejador correspondiente.
 async fn handle_incoming_connection(
     station_id: u32,
     mut stream: TcpStream,
@@ -227,23 +265,32 @@ async fn handle_incoming_connection(
     };
 
     let mut buf = vec![0u8; len as usize];
-    if stream.read_exact(&mut buf).await.is_err() { return; }
+    if stream.read_exact(&mut buf).await.is_err() {
+        return;
+    }
 
-    match bincode::deserialize::<MsgHandshakeStation>(&buf) {
-        Ok(handshake) => match handshake.client_type {
+    if let Ok(handshake) = bincode::deserialize::<MsgHandshakeStation>(&buf) {
+        match handshake.client_type {
             StationListenerClientType::Vehicle => {
-                println!("[Estación {} Listener]: Conexión identificada como [Vehículo]", station_id);
+                println!(
+                    "[Estación {} Listener]: Conexión identificada como [Vehículo]",
+                    station_id
+                );
                 handle_vehicle_request(station_id, stream, pump_addrs).await;
             }
             StationListenerClientType::Coordinator(coord_id) => {
-                println!("[Estación {} Listener]: Conexión identificada como [Coordinador {}]", station_id, coord_id);
-                handle_coordinator_notification(station_id, stream, station_addr, subserver_addr).await;
+                println!(
+                    "[Estación {} Listener]: Conexión identificada como [Coordinador {}]",
+                    station_id, coord_id
+                );
+                handle_coordinator_notification(station_id, stream, station_addr, subserver_addr)
+                    .await;
             }
-        },
-        Err(_) => {}
+        }
     }
 }
 
+/// Maneja notificaciones entrantes desde un coordinador regional.
 async fn handle_coordinator_notification(
     station_id: u32,
     mut stream: TcpStream,
@@ -256,26 +303,35 @@ async fn handle_coordinator_notification(
     };
 
     let mut buf = vec![0u8; len as usize];
-    if stream.read_exact(&mut buf).await.is_err() { return; }
+    if stream.read_exact(&mut buf).await.is_err() {
+        return;
+    }
 
-    match bincode::deserialize::<SubserverToStationMsg>(&buf) {
-        Ok(SubserverToStationMsg::NewLeader(new_leader)) => {
-            println!("[Estación {} Listener]: ¡Nuevo líder detectado! ID={}, Addr={}", station_id, new_leader.new_leader_id, new_leader.new_leader_addr);
+    if let Ok(SubserverToStationMsg::NewLeader(new_leader)) = bincode::deserialize::<SubserverToStationMsg>(&buf) {
+        println!(
+            "[Estación {} Listener]: ¡Nuevo líder detectado! ID={}, Addr={}",
+            station_id, new_leader.new_leader_id, new_leader.new_leader_addr
+        );
 
-            match new_leader.new_leader_addr.parse::<SocketAddr>() {
-                Ok(new_addr) => {
-                    let old_addr = *subserver_addr.read().await;
-                    println!("[Estación {} Listener]: Actualizando líder de {} a {}", station_id, old_addr, new_addr);
-                    *subserver_addr.write().await = new_addr;
-                    station_addr.do_send(MsgUpdateSubserverAddr { new_addr });
-                }
-                Err(e) => eprintln!("[Estación {} Listener]: Error al parsear dirección: {}", station_id, e),
+        match new_leader.new_leader_addr.parse::<SocketAddr>() {
+            Ok(new_addr) => {
+                let old_addr = *subserver_addr.read().await;
+                println!(
+                    "[Estación {} Listener]: Actualizando líder de {} a {}",
+                    station_id, old_addr, new_addr
+                );
+                *subserver_addr.write().await = new_addr;
+                station_addr.do_send(MsgUpdateSubserverAddr { new_addr });
             }
+            Err(e) => eprintln!(
+                "[Estación {} Listener]: Error al parsear dirección: {}",
+                station_id, e
+            ),
         }
-        _ => {}
     }
 }
 
+/// Maneja una conexión entrante, identificando el tipo de cliente y delegando al manejador correspondiente.
 async fn handle_vehicle_request(
     station_id: u32,
     mut stream: TcpStream,
@@ -343,6 +399,7 @@ async fn handle_vehicle_request(
     }
 }
 
+/// Lanza la "oreja" de la estación que mantiene la conexión con el subservidor.
 async fn launch_station_ear(
     station_id: u32,
     cerebro_addr: Addr<Station>,
@@ -372,15 +429,12 @@ async fn launch_station_ear(
                     id: station_id,
                 };
 
-                let handshake_success = if let Ok(payload) = bincode::serialize(&handshake) {
-                    let len = payload.len() as u32;
-                    if writer.write_u32(len).await.is_err() || writer.write_all(&payload).await.is_err() {
-                        false
-                    } else {
-                        true
+                let handshake_success = match bincode::serialize(&handshake) {
+                    Ok(payload) => {
+                        let len = payload.len() as u32;
+                        writer.write_u32(len).await.is_ok() && writer.write_all(&payload).await.is_ok()
                     }
-                } else {
-                    false
+                    Err(_) => false,
                 };
 
                 if handshake_success {
@@ -439,7 +493,10 @@ async fn launch_station_ear(
         }
 
         cerebro_addr.do_send(MsgConnectionLost);
-        println!("[Estación {} Oreja]: Esperando {:?} para reintentar...", station_id, current_delay);
+        println!(
+            "[Estación {} Oreja]: Esperando {:?} para reintentar...",
+            station_id, current_delay
+        );
 
         tokio::select! {
             _ = sleep(current_delay) => {
@@ -455,6 +512,7 @@ async fn launch_station_ear(
 
 impl Handler<MsgAskForSale> for Station {
     type Result = ();
+    /// Maneja la solicitud de venta de un surtidor.
     fn handle(&mut self, msg: MsgAskForSale, _ctx: &mut Context<Self>) -> Self::Result {
         println!(
             "[Estación {}] (Cerebro): Recibida MsgAskForSale de Surtidor.",
@@ -572,11 +630,15 @@ impl Handler<MsgAskForSale> for Station {
 
 impl Handler<ActMsgPaymentResponse> for Station {
     type Result = ();
+    /// Maneja la respuesta de pago recibida desde el subservidor.
     fn handle(&mut self, msg: ActMsgPaymentResponse, _ctx: &mut Context<Self>) -> Self::Result {
         let response = msg.0;
         if let Some(updated_cache) = response.cache_data {
             self.card_cache.insert(response.card_id, updated_cache);
-            println!("[Estación {}]: Caché refrescada para tarjeta {} tras venta online.", self.id, response.card_id);
+            println!(
+                "[Estación {}]: Caché refrescada para tarjeta {} tras venta online.",
+                self.id, response.card_id
+            );
         }
         if let Some(pump_addr) = self.pending_requests.remove(&response.transaction_id) {
             pump_addr.do_send(MsgFinalDecision {
@@ -594,6 +656,7 @@ impl Handler<ActMsgPaymentResponse> for Station {
 
 impl Handler<MsgConnectionLost> for Station {
     type Result = ();
+    /// Maneja la pérdida de conexión con el subservidor.
     fn handle(&mut self, _msg: MsgConnectionLost, _ctx: &mut Context<Self>) -> Self::Result {
         if self.is_online {
             println!(
@@ -609,25 +672,34 @@ impl Handler<MsgConnectionLost> for Station {
 }
 impl Handler<MsgConnectionRestored> for Station {
     type Result = ();
-    fn handle(&mut self, _msg: MsgConnectionRestored, _ctx: &mut Context<Self>) -> Self::Result {
+    /// Maneja la restauración de conexión con el subservidor.
+    fn handle(&mut self, _msg: MsgConnectionRestored, ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_online {
             self.is_online = true;
             println!("[Estación {}]: Conexión restaurada.", self.id);
-            self.try_send_pending_batch();
+            ctx.run_later(Duration::from_millis(500), |act, _ctx| {
+                if act.is_online {
+                    act.try_send_pending_batch();
+                }
+            });
         }
     }
 }
 
 impl Handler<ActMsgOfflineAck> for Station {
     type Result = ();
+    /// Maneja el ACK de ventas offline recibido desde el subservidor.
     fn handle(&mut self, msg: ActMsgOfflineAck, _ctx: &mut Context<Self>) -> Self::Result {
         let ack = msg.0;
         if let Some((pending_id, _)) = &self.pending_ack_buffer {
             if *pending_id == ack.batch_id {
-                println!("[Estación {}]: ACK recibido Lote #{}. Limpiando disco...", self.id, ack.batch_id);
+                println!(
+                    "[Estación {}]: ACK recibido Lote #{}. Limpiando disco...",
+                    self.id, ack.batch_id
+                );
                 self.pending_ack_buffer = None;
                 self.offline_storage.do_send(MsgUpdateStorage {
-                    sales: self.offline_buffer.clone()//mandamos esto por si ya teniamos offline sales
+                    sales: self.offline_buffer.clone(), //mandamos esto por si ya teniamos offline sales
                 });
 
                 self.try_send_pending_batch();
@@ -635,8 +707,10 @@ impl Handler<ActMsgOfflineAck> for Station {
         }
     }
 }
+
 impl Handler<ActMsgGlobalCacheBulkUpdate> for Station {
     type Result = ();
+    /// Maneja la actualización masiva de caché global recibida desde el subservidor.
     fn handle(
         &mut self,
         msg: ActMsgGlobalCacheBulkUpdate,
@@ -668,15 +742,20 @@ impl Handler<ActMsgGlobalCacheBulkUpdate> for Station {
 
         println!(
             "[Station {}] Caché sincronizada (Server Base + Buffers Locales). Entradas: {}",
-            self.id, self.card_cache.len()
+            self.id,
+            self.card_cache.len()
         );
     }
 }
 
 impl Handler<MsgUpdateSubserverAddr> for Station {
     type Result = ();
+    /// Maneja la actualización de la dirección del subservidor líder.
     fn handle(&mut self, _msg: MsgUpdateSubserverAddr, _ctx: &mut Context<Self>) -> Self::Result {
-        println!("[Estación {}]: Dirección líder actualizada. Disparando notificación de reconexión...", self.id);
+        println!(
+            "[Estación {}]: Dirección líder actualizada. Disparando notificación de reconexión...",
+            self.id
+        );
         self.reconnect_notify.notify_one();
     }
 }
@@ -700,6 +779,7 @@ mod tests {
 
     impl Handler<GetSnapshot> for Station {
         type Result = MessageResult<GetSnapshot>;
+        /// Proporciona un snapshot del estado interno de la estación para pruebas.
         fn handle(&mut self, _msg: GetSnapshot, _ctx: &mut Context<Self>) -> Self::Result {
             MessageResult(StationSnapshot {
                 is_online: self.is_online,
@@ -712,20 +792,22 @@ mod tests {
     fn make_station() -> Addr<Station> {
         let sub_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let listen_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        Station::new(42, sub_addr, listen_addr, HashMap::new()).start()
+        Station::new(42, sub_addr, listen_addr).start()
     }
 
     #[actix_rt::test]
+    /// Verifica el estado inicial de una estación recién creada.
     async fn station_new_initial_state() {
         let sub_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 55555));
         let listen_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 55556));
-        let st = Station::new(7, sub_addr, listen_addr, HashMap::new());
+        let st = Station::new(7, sub_addr, listen_addr);
         assert!(!st.is_online);
         assert_eq!(st.pump_addrs.len(), 0);
         assert_eq!(st.pending_requests.len(), 0);
     }
 
     #[actix_rt::test]
+    /// Verifica que al iniciar la estación se creen los surtidores.
     async fn station_started_creates_pumps() {
         let addr = make_station();
         // Pequeño delay para permitir `started`
@@ -735,6 +817,7 @@ mod tests {
     }
 
     #[actix_rt::test]
+    /// Verifica las transiciones de estado al perder y restaurar la conexión.
     async fn msg_connection_restored_and_lost_transitions() {
         let addr = make_station();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -751,6 +834,7 @@ mod tests {
     }
 
     #[actix_rt::test]
+    /// Verifica que una solicitud de venta en modo offline se apruebe automáticamente.
     async fn msg_ask_for_sale_offline_auto_approves() {
         let addr = make_station();
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -783,6 +867,7 @@ mod tests {
     }
 
     #[actix_rt::test]
+    /// Verifica que una respuesta de pago limpia las solicitudes pendientes.
     async fn payment_response_clears_pending() {
         let addr = make_station();
         tokio::time::sleep(Duration::from_millis(30)).await;

@@ -4,9 +4,9 @@ use std::io::Write;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tp_grupal_arustrados::admin::admin::Administrator;
+use tp_grupal_arustrados::administrator::admin::Administrator;
 use tp_grupal_arustrados::utils::messages::ActMsgCliCommand;
-use tp_grupal_arustrados::utils::utils::extract_config_map;
+use tp_grupal_arustrados::utils::aux::extract_config_map;
 
 #[actix_rt::main]
 async fn main() {
@@ -61,6 +61,7 @@ async fn main() {
     }
 }
 
+/// Lee líneas de stdin en un bucle y las envía al actor Administrator.
 async fn read_stdin_loop(admin_addr: Addr<Administrator>) {
     let mut stdin = BufReader::new(io::stdin()).lines();
     print!("> ");
@@ -105,10 +106,11 @@ async fn read_stdin_loop(admin_addr: Addr<Administrator>) {
     }
 }
 
+/// Extrae los IDs del administrador y la compañía desde los argumentos de línea de comandos.
 pub fn extract_ids() -> (u32, u32) {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        eprintln!("Uso: cargo run --bin admin <id> <company_id>");
+        eprintln!("Uso: cargo run --bin administrator <id> <company_id>");
         std::process::exit(1);
     }
 

@@ -1,7 +1,0 @@
-[
-  { "id": 1, "role": "central_server", "ip": "127.0.0.1", "port": 8001 },
-  { "id": 2, "role": "subservidor", "ip": "127.0.0.1", "port": 8002 },
-  { "id": 3, "role": "subservidor", "ip": "127.0.0.1", "port": 8003 },
-  { "id": 4, "role": "subservidor", "ip": "127.0.0.1", "port": 8004 },
-  { "id": 5, "role": "station", "ip": "127.0.0.1", "port": 9003 }
-]

@@ -1,5 +1,5 @@
 use crate::central_server::database::DbEvent;
-use crate::station::pump::Pump;
+use crate::station_pump::pump::Pump;
 use crate::utils::types::{BulkId, CentralServerClientType, OfflineBatchId, SubserverClientType};
 pub(crate) use crate::utils::types::{
     CentralCardData, CentralCompanyData, Fuel, FullCardData, LockedResource, OfflineSale,
@@ -26,6 +26,22 @@ pub struct MsgOfflineAck {
     pub station_id: u32,
     pub batch_id: OfflineBatchId,
 }
+
+#[derive(Message)]
+#[rtype(result = "()")]
+/// Reescribir completamente la base de datos en disco.
+pub struct MsgOverwriteDb {
+    pub companies: HashMap<usize, CentralCompanyData>,
+    pub cards: HashMap<usize, CentralCardData>,
+}
+
+#[derive(Message)]
+#[rtype(result = "u64")]
+pub struct MsgLoadStateVersion;
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct MsgSaveStateVersion(pub u64);
 
 #[derive(Serialize, Deserialize, Debug)]
 /// Estación -> Subservidor (TCP): Mensajes enviados hacia el subservidor.
@@ -120,7 +136,7 @@ pub struct MsgNewLeader {
 
 #[derive(Message)]
 #[rtype(result = "()")]
-/// Timer interno: expiró el tiempo de espera para recibir respuesta del admin.
+/// Timer interno: expiró el tiempo de espera para recibir respuesta del administrator.
 pub struct ActMsgAdminCommandTimeout;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -337,7 +353,7 @@ pub enum CentralToSubserverMsg {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-/// Handshake subservidor/admin indicando tipo de cliente al servidor central.
+/// Handshake subservidor/administrator indicando tipo de cliente al servidor central.
 pub struct MsgHandshakeCentralServer {
     pub client_type: CentralServerClientType,
     pub id: u32,

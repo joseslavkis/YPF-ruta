@@ -107,7 +107,7 @@ pub struct StationCardCache {
 }
 
 /// Solicitud de lock en cola dentro del servidor central para un recurso.
-/// Se almacena mientras el admin espera que el lock quede libre.
+/// Se almacena mientras el administrator espera que el lock quede libre.
 #[derive(Clone, Debug)]
 pub struct LockRequest {
     pub admin_id: u32,

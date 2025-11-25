@@ -32,33 +32,33 @@ CENTRAL_PID=$!
 sleep 1
 
 echo "[SCRIPT] Lanzando Región 1..."
-cargo run --release --bin regional_coord 11 subserver_region1.json &
+cargo run --release --bin regional_coord 11 config_jsons/subserver_region1.json &
 sleep 1
-cargo run --release --bin regional_coord 12 subserver_region1.json &
+cargo run --release --bin regional_coord 12 config_jsons/subserver_region1.json &
 sleep 1
-cargo run --release --bin regional_coord 13 subserver_region1.json &
+cargo run --release --bin regional_coord 13 config_jsons/subserver_region1.json &
 sleep 1
-cargo run --release --bin station 101 station_region1.json &
+cargo run --release --bin station 101 config_jsons/station_region1.json &
 sleep 1
 
 echo "[SCRIPT] Lanzando Región 2..."
-cargo run --release --bin regional_coord 21 subserver_region2.json &
+cargo run --release --bin regional_coord 21 config_jsons/subserver_region2.json &
 sleep 1
-cargo run --release --bin regional_coord 22 subserver_region2.json &
+cargo run --release --bin regional_coord 22 config_jsons/subserver_region2.json &
 sleep 1
-cargo run --release --bin regional_coord 23 subserver_region2.json &
+cargo run --release --bin regional_coord 23 config_jsons/subserver_region2.json &
 sleep 1
-cargo run --release --bin station 102 station_region2.json &
+cargo run --release --bin station 102 config_jsons/station_region2.json &
 sleep 1
 
 echo "[SCRIPT] Lanzando Región 3..."
-cargo run --release --bin regional_coord 31 subserver_region3.json &
+cargo run --release --bin regional_coord 31 config_jsons/subserver_region3.json &
 sleep 1
-cargo run --release --bin regional_coord 32 subserver_region3.json &
+cargo run --release --bin regional_coord 32 config_jsons/subserver_region3.json &
 sleep 1
-cargo run --release --bin regional_coord 33 subserver_region3.json &
+cargo run --release --bin regional_coord 33 config_jsons/subserver_region3.json &
 sleep 1
-cargo run --release --bin station 103 station_region3.json &
+cargo run --release --bin station 103 config_jsons/station_region3.json &
 sleep 1
 echo -e "\n[SCRIPT] Simulación en marcha. Todos los procesos están corriendo."
 echo "[SCRIPT] Presiona Ctrl+C para detener toda la simulación."

@@ -1,12 +1,11 @@
-use std::io::Write;
-use std::io::{BufRead, BufReader};
+use crate::utils::messages::{MsgLoadAll, MsgLoadBatchId, MsgSaveBatchId, MsgUpdateStorage};
 use crate::utils::types::OfflineSale;
 use actix::prelude::*;
 use std::fs;
 use std::fs::OpenOptions;
+use std::io::Write;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use crate::utils::messages::{MsgLoadAll, MsgLoadBatchId, MsgSaveBatchId, MsgUpdateStorage};
-
 
 /// Actor que maneja la persistencia de ventas offline en un archivo JSON.
 /// Garantiza durabilidad ante caídas del proceso de la estación.
@@ -31,6 +30,8 @@ impl OfflineStorage {
         }
     }
 
+    /// Lee el ID del último batch procesado desde el archivo de estado.
+    /// Si el archivo no existe o está corrupto, retorna 1.
     fn load_batch_id(&self) -> u64 {
         if let Ok(content) = fs::read_to_string(&self.state_file_path) {
             if let Ok(id) = serde_json::from_str::<u64>(&content) {
@@ -40,6 +41,7 @@ impl OfflineStorage {
         1
     }
 
+    /// Guarda el ID del último batch procesado en el archivo de estado.
     fn save_batch_id(&self, id: u64) {
         if let Ok(json) = serde_json::to_string(&id) {
             let _ = fs::write(&self.state_file_path, json);
@@ -60,10 +62,17 @@ impl OfflineStorage {
         for (line_num, line) in reader.lines().enumerate() {
             match line {
                 Ok(content) => {
-                    if content.trim().is_empty() { continue; }
+                    if content.trim().is_empty() {
+                        continue;
+                    }
                     match serde_json::from_str::<OfflineSale>(&content) {
                         Ok(sale) => sales.push(sale),
-                        Err(e) => eprintln!("[Storage {}] Error parseando línea {}: {}", self.station_id, line_num + 1, e),
+                        Err(e) => eprintln!(
+                            "[Storage {}] Error parseando línea {}: {}",
+                            self.station_id,
+                            line_num + 1,
+                            e
+                        ),
                     }
                 }
                 Err(e) => eprintln!("[Storage {}] Error leyendo archivo: {}", self.station_id, e),
@@ -71,12 +80,17 @@ impl OfflineStorage {
         }
 
         if !sales.is_empty() {
-            println!("[Storage {}] Cargadas {} ventas desde disco.", self.station_id, sales.len());
+            println!(
+                "[Storage {}] Cargadas {} ventas desde disco.",
+                self.station_id,
+                sales.len()
+            );
         }
 
         sales
     }
 
+    /// Agrega una venta offline al archivo JSON.
     fn append_single_sale(&self, sale: &OfflineSale) -> Result<(), String> {
         let json_line = serde_json::to_string(sale).map_err(|e| e.to_string())?;
 
@@ -91,6 +105,8 @@ impl OfflineStorage {
         Ok(())
     }
 
+    /// Sobrescribe el archivo JSON con una nueva lista de ventas.
+    /// Usado para compactar el almacenamiento después de sincronizar ventas.
     fn overwrite_file(&self, sales: &[OfflineSale]) -> Result<(), String> {
         let mut file = fs::File::create(&self.file_path).map_err(|e| e.to_string())?;
 
@@ -99,7 +115,11 @@ impl OfflineStorage {
             writeln!(file, "{}", json_line).map_err(|e| e.to_string())?;
         }
 
-        println!("[Storage {}] Archivo compactado/reescrito ({} ventas restantes).", self.station_id, sales.len());
+        println!(
+            "[Storage {}] Archivo compactado/reescrito ({} ventas restantes).",
+            self.station_id,
+            sales.len()
+        );
         Ok(())
     }
 }
@@ -116,10 +136,9 @@ impl Actor for OfflineStorage {
     }
 }
 
-
-/// Mensaje: Agregar una venta offline al almacenamiento persistente.
 #[derive(Message)]
 #[rtype(result = "Result<(), String>")]
+/// Mensaje: Agregar una venta offline al almacenamiento persistente.
 pub struct MsgAppendSale {
     pub sale: OfflineSale,
 }
@@ -127,6 +146,7 @@ pub struct MsgAppendSale {
 impl Handler<MsgAppendSale> for OfflineStorage {
     type Result = Result<(), String>;
 
+    /// Maneja el mensaje agregando la venta al archivo JSON.
     fn handle(&mut self, msg: MsgAppendSale, _ctx: &mut Context<Self>) -> Self::Result {
         self.append_single_sale(&msg.sale)
     }
@@ -135,6 +155,7 @@ impl Handler<MsgAppendSale> for OfflineStorage {
 impl Handler<MsgLoadAll> for OfflineStorage {
     type Result = Vec<OfflineSale>;
 
+    /// Maneja el mensaje cargando todas las ventas desde el archivo JSON.
     fn handle(&mut self, _msg: MsgLoadAll, _ctx: &mut Context<Self>) -> Self::Result {
         self.load_sales()
     }
@@ -142,6 +163,8 @@ impl Handler<MsgLoadAll> for OfflineStorage {
 
 impl Handler<MsgLoadBatchId> for OfflineStorage {
     type Result = u64;
+
+    /// Maneja el mensaje cargando el ID del último batch procesado desde el archivo de estado.
     fn handle(&mut self, _msg: MsgLoadBatchId, _ctx: &mut Context<Self>) -> Self::Result {
         self.load_batch_id()
     }
@@ -149,19 +172,22 @@ impl Handler<MsgLoadBatchId> for OfflineStorage {
 
 impl Handler<MsgSaveBatchId> for OfflineStorage {
     type Result = ();
+
+    /// Maneja el mensaje guardando el ID del último batch procesado en el archivo de estado.
     fn handle(&mut self, msg: MsgSaveBatchId, _ctx: &mut Context<Self>) {
         self.save_batch_id(msg.0);
     }
 }
 
-/// Mensaje: Verificar si hay ventas pendientes sin leer.
 #[derive(Message)]
 #[rtype(result = "bool")]
+/// Mensaje: Verificar si hay ventas pendientes sin leer.
 pub struct MsgIsEmpty;
 
 impl Handler<MsgIsEmpty> for OfflineStorage {
     type Result = bool;
 
+    /// Maneja el mensaje verificando si hay ventas pendientes sin leer.
     fn handle(&mut self, _msg: MsgIsEmpty, _ctx: &mut Context<Self>) -> Self::Result {
         let sales = self.load_sales();
         sales.is_empty()
@@ -171,6 +197,7 @@ impl Handler<MsgIsEmpty> for OfflineStorage {
 impl Handler<MsgUpdateStorage> for OfflineStorage {
     type Result = Result<(), String>;
 
+    /// Maneja el mensaje guardando el ID del último batch procesado en el archivo de estado.
     fn handle(&mut self, msg: MsgUpdateStorage, _ctx: &mut Context<Self>) -> Self::Result {
         self.overwrite_file(&msg.sales)
     }
@@ -182,12 +209,14 @@ mod tests {
     use actix_rt::test as actix_test;
     use std::fs;
 
+    /// Limpia el archivo de ventas offline usado en las pruebas.
     fn cleanup_test_file(station_id: u32) {
         let path = PathBuf::from(format!("offline_sales_station_{}.json", station_id));
         let _ = fs::remove_file(path);
     }
 
     #[actix_test]
+    /// Prueba que se pueden agregar y recuperar ventas correctamente.
     async fn append_and_retrieve_sales() {
         let test_id = 9999;
         cleanup_test_file(test_id);
@@ -229,7 +258,20 @@ mod tests {
         let is_empty = storage.send(MsgIsEmpty).await.unwrap();
         assert!(!is_empty);
 
-        // Verificar que ahora está vacío
+        // Leer todas las ventas y verificar contenido
+        let ventas = storage.send(MsgLoadAll).await.unwrap();
+        assert_eq!(ventas.len(), 2);
+        assert!(ventas.iter().any(|s| s.card_id == sale1.card_id && s.timestamp == sale1.timestamp));
+        assert!(ventas.iter().any(|s| s.card_id == sale2.card_id && s.timestamp == sale2.timestamp));
+
+        // Consumir (vaciar) usando MsgUpdateStorage con lista vacía
+        storage
+            .send(MsgUpdateStorage { sales: vec![] })
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Ahora sí debe estar vacío
         let is_empty_after = storage.send(MsgIsEmpty).await.unwrap();
         assert!(is_empty_after);
 
@@ -237,6 +279,7 @@ mod tests {
     }
 
     #[actix_test]
+    /// Prueba que la persistencia sobrevive a reinicios del actor.
     async fn persistence_survives_restart() {
         let test_id = 9998;
         cleanup_test_file(test_id);

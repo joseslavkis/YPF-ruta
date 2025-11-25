@@ -10,7 +10,7 @@ use std::env;
 ///
 /// Retorna: `HashMap<usize, ProcesoInfo>` indexado por `id`, que describe los procesos del sistema.
 pub fn extract_config_map() -> HashMap<usize, ProcesoInfo> {
-    match config::load_config("mapa.json") {
+    match config::load_config("config_jsons/mapa.json") {
         Ok(map) => map,
         Err(e) => {
             eprintln!("[Error]: No se pudo cargar mapa.json: {}", e);

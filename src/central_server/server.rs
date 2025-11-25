@@ -56,7 +56,17 @@ impl Actor for CentralServer {
                     Ok(Err(_)) => eprintln!("[Central {}] Error interno cargando DB", act.id),
                     Err(e) => eprintln!("[Central {}] Error de comunicación con DB: {}", act.id, e),
                 }
-                // Lanzar servicios de red SOLO después de cargar datos
+                act.launch_network_services(ctx);
+            })
+            .then(|_, act, _| {
+                act.db_addr.send(MsgLoadStateVersion).into_actor(act)
+            })
+            .map(|res, act, ctx| {
+                if let Ok(ver) = res {
+                    act.state_version = ver;
+                    println!("[Central {}] Versión inicial establecida en: {}", act.id, ver);
+                }
+
                 act.launch_network_services(ctx);
             })
             .wait(ctx);
@@ -94,6 +104,7 @@ impl CentralServer {
         })
     }
 
+    /// Obtiene la dirección de escucha del servidor central desde el mapa de procesos.
     fn get_my_listen_addr(&self) -> Option<SocketAddr> {
         self.map
             .values()
@@ -104,7 +115,13 @@ impl CentralServer {
                     .ok()
             })
     }
+    fn next_version(&mut self) -> u64 {
+        self.state_version += 1;
+        self.db_addr.do_send(MsgSaveStateVersion(self.state_version));
+        self.state_version
+    }
 
+    /// Lanza los servicios de red del servidor central.
     fn launch_network_services(&self, ctx: &mut Context<Self>) {
         // 1. Iniciar el servidor TCP unificado (escucha conexiones de Admin, Subserver y Peers)
         if let Some(listen_addr) = self.get_my_listen_addr() {
@@ -126,8 +143,6 @@ impl CentralServer {
             return;
         }
 
-        // 2. Iniciar conectores P2P hacia peers con ID menor (Topología Bully)
-        // Se conecta solo a los de ID menor para evitar conexiones duplicadas (el de ID mayor acepta).
         let self_id = self.id;
         let cerebro_addr = ctx.address();
 
@@ -148,7 +163,6 @@ impl CentralServer {
             }
         }
 
-        // 3. Programar el inicio de la elección si no hay líder tras 5 segundos
         ctx.run_later(std::time::Duration::from_secs(5), |act, ctx| {
             if act.leader_id.is_none() {
                 println!(
@@ -160,6 +174,7 @@ impl CentralServer {
         });
     }
 
+    /// Verifica si el acumulador de broadcast supera el umbral y envía un BulkUpdate si es así.
     fn check_and_broadcast_accumulated(&mut self) {
         if self.broadcast_accumulator >= CENTRAL_BROADCAST_THRESHOLD {
             println!(
@@ -188,6 +203,7 @@ impl CentralServer {
         }
     }
 
+    /// Obtiene la dirección de escucha de un servidor central por su ID.
     fn get_listen_addr_by_id(&self, id: usize) -> Option<SocketAddr> {
         self.map
             .values()
@@ -199,6 +215,7 @@ impl CentralServer {
             })
     }
 
+    /// Maneja la creación de una nueva compañía solicitada por un administrador.
     fn create_company(
         &mut self,
         admin_tx: &Sender<CentralToAdminMsg>,
@@ -219,13 +236,16 @@ impl CentralServer {
                 cards_in_company: HashSet::new(),
             };
             e.insert(new_company);
-            self.db_addr.do_send(MsgPersistEvent(DbEvent::CompanyCreated { id: req.company_id, limit: req.global_limit }));
+            self.db_addr
+                .do_send(MsgPersistEvent(DbEvent::CompanyCreated {
+                    id: req.company_id,
+                    limit: req.global_limit,
+                }));
             message = format!(
                 "Compañía {} creada con límite {}.",
                 req.company_id, req.global_limit
             );
             println!("[Central {}] {}", self.id, message);
-            // Replicación líder
             let ver = self.next_version();
             self.replicate_if_leader(CentralReplicationMsg::ApplyCompanyCreate {
                 version: ver,
@@ -250,6 +270,7 @@ impl CentralServer {
         }
     }
 
+    /// Maneja la creación de una nueva tarjeta solicitada por un administrador.
     fn create_card(&mut self, admin_tx: &Sender<CentralToAdminMsg>, req: &MsgAdminCreateCard) {
         println!(
             "[Central {}] Admin {} pide crear tarjeta {}",
@@ -290,6 +311,7 @@ impl CentralServer {
         }
     }
 
+    /// Valida y crea una nueva tarjeta, retornando un mensaje de éxito o error.
     fn validate_and_create_card(&mut self, req: &MsgAdminCreateCard) -> Result<String, String> {
         if self.all_cards.contains_key(&req.card_id) {
             return Err(format!("Error: Tarjeta {} ya existe.", req.card_id));
@@ -312,6 +334,7 @@ impl CentralServer {
         ))
     }
 
+    /// Valida el límite de la compañía para la tarjeta a crear.
     fn validate_company_limit(&self, req: &MsgAdminCreateCard) -> Result<(), String> {
         let company = self.all_companies.get(&req.company_id).ok_or_else(|| {
             format!(
@@ -326,17 +349,17 @@ impl CentralServer {
             .filter(|card| card.company_id == req.company_id)
             .map(|card| card.individual_limit_price)
             .sum();
-
-        if total_assigned + req.individual_limit > company.global_limit_price {
+        if total_assigned + req.individual_limit > (company.global_limit_price as f64 * 0.85) as u64 {
             return Err(format!(
-                "Error: No se puede asignar límite {} a tarjeta {}. Límite global de compañía {} es {}, ya se han asignado {} a otras tarjetas.",
-                req.individual_limit, req.card_id, req.company_id, company.global_limit_price, total_assigned
+                "Error: El nuevo límite total excedería el límite global de la compañía ({}).",
+                company.global_limit_price
             ));
         }
 
         Ok(())
     }
 
+    /// Crea y registra una nueva tarjeta en la base de datos.
     fn create_and_register_card(&mut self, req: &MsgAdminCreateCard) {
         let hard_limit = req.individual_limit;
         let soft_limit = (hard_limit as f64 * 0.8) as u64;
@@ -354,13 +377,16 @@ impl CentralServer {
         if let Some(company) = self.all_companies.get_mut(&req.company_id) {
             company.cards_in_company.insert(req.card_id);
         }
-        self.db_addr.do_send(MsgPersistEvent(DbEvent::CardCreated { id: req.card_id, company_id: req.company_id, limit: req.individual_limit }));
+        self.db_addr.do_send(MsgPersistEvent(DbEvent::CardCreated {
+            id: req.card_id,
+            company_id: req.company_id,
+            limit: req.individual_limit,
+        }));
 
         println!(
             "[Central {}] Tarjeta {} creada para Compañía {}.",
             self.id, req.card_id, req.company_id
         );
-        // Replicación líder
         let ver = self.next_version();
         self.replicate_if_leader(CentralReplicationMsg::ApplyCardCreate {
             version: ver,
@@ -370,6 +396,7 @@ impl CentralServer {
         });
     }
 
+    /// Difunde la creación de una nueva tarjeta a todos los subservidores activos.
     fn broadcast_card_creation(&self, req: &MsgAdminCreateCard) {
         if let Some(card) = self.all_cards.get(&req.card_id) {
             let update_msg = CentralToSubserverMsg::GlobalCacheUpdate(MsgGlobalCacheUpdate {
@@ -388,6 +415,7 @@ impl CentralServer {
         }
     }
 
+    /// Maneja la solicitud de datos de un administrador.
     fn request_data(&mut self, admin_tx: &Sender<CentralToAdminMsg>, req: &MsgAdminRequestData) {
         println!(
             "[Central {}] Admin {} pide datos de compañía {}",
@@ -447,6 +475,7 @@ impl CentralServer {
         }
     }
 
+    /// Maneja la solicitud de lock de un administrador.
     fn request_lock(&mut self, admin_tx: &Sender<CentralToAdminMsg>, req: &MsgAdminRequestLock) {
         println!(
             "[Central {}] Admin {} pide lock sobre {:?}",
@@ -476,6 +505,7 @@ impl CentralServer {
         self.grant_or_enqueue_lock(admin_tx, req);
     }
 
+    /// Valida la solicitud de lock de un administrador.
     fn validate_lock_request(&self, req: &MsgAdminRequestLock) -> Option<String> {
         if !self.resource_exists(&req.resource) {
             return Some("Recurso no existe".to_string());
@@ -512,6 +542,7 @@ impl CentralServer {
         None
     }
 
+    /// Verifica si un recurso existe en la base de datos.
     fn resource_exists(&self, resource: &LockedResource) -> bool {
         match resource {
             LockedResource::Company(id) => self.all_companies.contains_key(id),
@@ -519,6 +550,7 @@ impl CentralServer {
         }
     }
 
+    /// Concede el lock solicitado o encola la solicitud si el recurso está ocupado.
     fn grant_or_enqueue_lock(
         &mut self,
         admin_conn: &Sender<CentralToAdminMsg>,
@@ -578,6 +610,7 @@ impl CentralServer {
         }
     }
 
+    /// Maneja la actualización de límite solicitada por un administrador.
     fn update_limit(&mut self, admin_tx: &Sender<CentralToAdminMsg>, req: &MsgAdminUpdateLimit) {
         println!(
             "[Central {}] Admin {} actualiza límite de {:?}",
@@ -613,7 +646,31 @@ impl CentralServer {
         }
     }
 
+    /// Actualiza el límite de una tarjeta, retornando éxito o razón de fallo.
     fn update_card_limit(&mut self, card_id: usize, new_limit: u64) -> (bool, Option<String>) {
+        let company_id = if let Some(c) = self.all_cards.get(&card_id) {
+            c.company_id
+        } else {
+            return (false, Some("La tarjeta ya no existe".to_string()));
+        };
+
+        if let Some(company) = self.all_companies.get(&company_id) {
+            let current_assigned_sum: u64 = self.all_cards.iter()
+                .filter(|(&id, card)| card.company_id == company_id && id != card_id)
+                .map(|(_, card)| card.individual_limit_price)
+                .sum();
+
+            if (current_assigned_sum as f64 * 0.85) as u64 + new_limit > company.global_limit_price {
+                return (false, Some(format!(
+                    "Rechazado: El nuevo límite total ({}) excedería el límite global de la compañía ({})",
+                    current_assigned_sum + new_limit,
+                    company.global_limit_price
+                )));
+            }
+        } else {
+            return (false, Some("Error interno: Compañía asociada no encontrada".to_string()));
+        }
+
         let Some(card_data) = self.all_cards.get_mut(&card_id) else {
             return (false, Some("La tarjeta ya no existe".to_string()));
         };
@@ -636,11 +693,18 @@ impl CentralServer {
                 )),
             );
         }
+
         let old_limit = card_data.hard_limit;
         card_data.individual_limit_price = new_limit;
         card_data.hard_limit = new_limit;
         card_data.soft_limit = (new_limit as f64 * 0.8) as u64;
-        self.db_addr.do_send(MsgPersistEvent(DbEvent::CardLimitUpdated { id: card_id, new_limit }));
+
+        self.db_addr
+            .do_send(MsgPersistEvent(DbEvent::CardLimitUpdated {
+                id: card_id,
+                new_limit,
+            }));
+
         let update_msg = CentralToSubserverMsg::GlobalCacheUpdate(MsgGlobalCacheUpdate {
             card_id,
             data: card_data.clone().into(),
@@ -664,9 +728,11 @@ impl CentralServer {
             card_id,
             new_limit,
         });
+
         (true, None)
     }
 
+    /// Actualiza el límite de una compañía, retornando éxito o razón de fallo.
     fn update_company_limit(
         &mut self,
         company_id: usize,
@@ -699,7 +765,11 @@ impl CentralServer {
         }
         let old_limit = company_data.global_limit_price;
         company_data.global_limit_price = new_limit;
-        self.db_addr.do_send(MsgPersistEvent(DbEvent::CompanyLimitUpdated { id: company_id, new_limit }));
+        self.db_addr
+            .do_send(MsgPersistEvent(DbEvent::CompanyLimitUpdated {
+                id: company_id,
+                new_limit,
+            }));
         let limit_delta = new_limit.abs_diff(old_limit);
         self.broadcast_accumulator += limit_delta as usize;
         self.check_and_broadcast_accumulated();
@@ -713,6 +783,7 @@ impl CentralServer {
         (true, None)
     }
 
+    /// Maneja la liberación de un lock solicitada por un administrador.
     fn release_lock(&mut self, req: &MsgAdminReleaseLock) {
         println!(
             "[Central {}] Admin {} libera lock sobre {:?}",
@@ -756,7 +827,7 @@ impl CentralServer {
         }
     }
 
-    // Bully Eleccion y Replicacion Logica (similar al RegionalCoordinator) !!!!!!!!!
+    /// Inicia una elección Bully.
     fn start_election(&mut self, ctx: &mut Context<Self>) {
         if self.waiting_for_ok {
             println!(
@@ -795,6 +866,7 @@ impl CentralServer {
         }
     }
 
+    /// Convierte este servidor en líder del cluster.
     fn become_leader(&mut self, ctx: &mut Context<Self>) {
         println!("[Central {}] Me convierto en LÍDER del cluster.", self.id);
         self.is_leader = true;
@@ -821,7 +893,6 @@ impl CentralServer {
             }
         }
 
-        // CLAVE: Solo hacer snapshot si ya tengo datos reales
         if self.state_version > 0 || !self.all_companies.is_empty() || !self.all_cards.is_empty() {
             println!(
                 "[Central {}] Tengo estado válido (v{}), enviando snapshot a followers...",
@@ -841,6 +912,7 @@ impl CentralServer {
         });
     }
 
+    /// Solicita un snapshot completo a los peers.
     fn request_snapshot_from_peers(&self) {
         let req = CentralPeerWireMsg::Repl(CentralReplicationMsg::RequestFullSnapshot {
             server_id: self.id as u64,
@@ -850,6 +922,7 @@ impl CentralServer {
         }
     }
 
+    /// Programa la verificación periódica del liderazgo.
     fn schedule_leader_check(&self, ctx: &mut Context<Self>) {
         ctx.run_later(std::time::Duration::from_secs(10), |act, ctx| {
             if act.leader_id.is_none() {
@@ -859,6 +932,7 @@ impl CentralServer {
         });
     }
 
+    /// Difunde un snapshot completo a todos los peers.
     fn broadcast_full_snapshot(&self) {
         if !self.is_leader {
             return;
@@ -882,11 +956,7 @@ impl CentralServer {
         }
     }
 
-    fn next_version(&mut self) -> u64 {
-        self.state_version += 1;
-        self.state_version
-    }
-
+    /// Replica un mensaje de replicación a todos los peers si este servidor es líder.
     fn replicate_if_leader(&self, msg: CentralReplicationMsg) {
         if !self.is_leader {
             return;
@@ -901,6 +971,7 @@ impl CentralServer {
         }
     }
 
+    /// Aplica un mensaje de replicación recibido.
     fn apply_replication(&mut self, rep: CentralReplicationMsg) {
         match rep {
             CentralReplicationMsg::FullSnapshot {
@@ -909,8 +980,8 @@ impl CentralServer {
                 cards,
                 locked,
             } => {
-                if version >= self.state_version {
-                    self.state_version = version;
+                if version >= self.state_version || (self.state_version == 0 && !companies.is_empty()) {                    self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                     self.all_companies = companies;
                     self.all_cards = cards;
                     self.locked_resources = locked;
@@ -918,7 +989,25 @@ impl CentralServer {
                         "[Central {}] Snapshot aplicado (version {}).",
                         self.id, version
                     );
-                    self.db_addr.do_send(MsgOverwriteDb{companies: self.all_companies.clone(), cards: self.all_cards.clone()});
+                    self.db_addr.do_send(MsgOverwriteDb {
+                        companies: self.all_companies.clone(),
+                        cards: self.all_cards.clone(),
+                    });
+                    if self.is_leader {
+                        println!("[Central {}] Propagando estado recuperado a Subservers...", self.id);
+
+                        let mut all_cards_map: HashMap<usize, FullCardData> = HashMap::new();
+                        for (card_id, card_data) in &self.all_cards {
+                            all_cards_map.insert(*card_id, card_data.clone().into());
+                        }
+                        let bulk_msg = CentralToSubserverMsg::GlobalCacheBulkUpdate(MsgGlobalCacheBulkUpdate {
+                            all_cards: all_cards_map,
+                        });
+
+                        for tx in self.active_subservers.values() {
+                            let _ = tx.try_send(bulk_msg.clone());
+                        }
+                    }
                 }
             }
             CentralReplicationMsg::ApplyCompanyCreate {
@@ -928,7 +1017,12 @@ impl CentralServer {
             } => {
                 if version > self.state_version {
                     self.state_version = version;
-                    self.db_addr.do_send(MsgPersistEvent(DbEvent::CompanyCreated{id: company_id, limit: global_limit}));
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
+                    self.db_addr
+                        .do_send(MsgPersistEvent(DbEvent::CompanyCreated {
+                            id: company_id,
+                            limit: global_limit,
+                        }));
                 }
                 self.all_companies
                     .entry(company_id)
@@ -946,7 +1040,12 @@ impl CentralServer {
             } => {
                 if version > self.state_version {
                     self.state_version = version;
-                    self.db_addr.do_send(MsgPersistEvent(DbEvent::CardCreated{id: card_id, company_id, limit: individual_limit}));
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
+                    self.db_addr.do_send(MsgPersistEvent(DbEvent::CardCreated {
+                        id: card_id,
+                        company_id,
+                        limit: individual_limit,
+                    }));
                 }
                 let hard_limit = individual_limit;
                 let soft_limit = (hard_limit as f64 * 0.8) as u64;
@@ -968,7 +1067,12 @@ impl CentralServer {
             } => {
                 if version > self.state_version {
                     self.state_version = version;
-                    self.db_addr.do_send(MsgPersistEvent(DbEvent::CompanyLimitUpdated{id: company_id, new_limit}));
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
+                    self.db_addr
+                        .do_send(MsgPersistEvent(DbEvent::CompanyLimitUpdated {
+                            id: company_id,
+                            new_limit,
+                        }));
                 }
                 if let Some(c) = self.all_companies.get_mut(&company_id) {
                     c.global_limit_price = new_limit;
@@ -981,8 +1085,13 @@ impl CentralServer {
             } => {
                 if version > self.state_version {
                     self.state_version = version;
-                    self.db_addr.do_send(MsgPersistEvent(DbEvent::CardLimitUpdated{id: card_id, new_limit}));
-                }               
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
+                    self.db_addr
+                        .do_send(MsgPersistEvent(DbEvent::CardLimitUpdated {
+                            id: card_id,
+                            new_limit,
+                        }));
+                }
                 if let Some(card) = self.all_cards.get_mut(&card_id) {
                     card.individual_limit_price = new_limit;
                     card.hard_limit = new_limit;
@@ -992,6 +1101,7 @@ impl CentralServer {
             CentralReplicationMsg::ApplyBulkSpend { version, bulks } => {
                 if version > self.state_version {
                     self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                 }
                 for (card_id, amount) in bulks {
                     if let Some(card) = self.all_cards.get_mut(&card_id) {
@@ -999,13 +1109,15 @@ impl CentralServer {
                         if let Some(company) = self.all_companies.get_mut(&card.company_id) {
                             company.current_global_spent += amount;
                         }
-                        self.db_addr.do_send(MsgPersistEvent(DbEvent::BalanceUpdated{card_id, amount}));
+                        self.db_addr
+                            .do_send(MsgPersistEvent(DbEvent::BalanceUpdated { card_id, amount }));
                     }
                 }
             }
             CentralReplicationMsg::ReleaseLock { version, resource } => {
                 if version > self.state_version {
                     self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                 }
                 self.locked_resources.remove(&resource);
             }
@@ -1016,19 +1128,17 @@ impl CentralServer {
             } => {
                 if version > self.state_version {
                     self.state_version = version;
+                    self.db_addr.do_send(MsgSaveStateVersion(version));
                 }
                 self.locked_resources.insert(resource, owner_admin);
             }
             CentralReplicationMsg::RequestFullSnapshot { server_id } => {
-                // Cualquier nodo con estado puede responder
                 println!(
                     "[Central {}] Recibida petición de snapshot de peer {}",
                     self.id, server_id
                 );
 
-                // Solo respondemos si tenemos un estado razonablemente actualizado
-                // (puedes ser más estricto: solo si state_version > 0)
-                if self.state_version > 0 && !self.all_companies.is_empty() {
+                if self.state_version > 0 || !self.all_companies.is_empty() {
                     let snapshot = CentralPeerWireMsg::Repl(CentralReplicationMsg::FullSnapshot {
                         version: self.state_version,
                         companies: self.all_companies.clone(),
@@ -1036,7 +1146,6 @@ impl CentralServer {
                         locked: self.locked_resources.clone(),
                     });
 
-                    // Enviar DIRECTAMENTE al peer que lo pidió
                     if let Some(tx) = self.active_peers.get(&(server_id as u32)) {
                         let _ = tx.try_send(snapshot);
                         println!(
@@ -1059,8 +1168,10 @@ impl CentralServer {
         }
     }
 }
+
 impl Handler<ActMsgRegisterSubserver> for CentralServer {
     type Result = ();
+    /// Maneja el registro de un subservidor.
     fn handle(&mut self, msg: ActMsgRegisterSubserver, _ctx: &mut Context<Self>) -> Self::Result {
         self.active_subservers
             .insert(msg.subserver_id, msg.tx.clone());
@@ -1111,6 +1222,7 @@ impl Handler<ActMsgRegisterSubserver> for CentralServer {
 }
 impl Handler<ActMsgSubserverDisconnected> for CentralServer {
     type Result = ();
+    /// Maneja la desconexión de un subservidor.
     fn handle(
         &mut self,
         msg: ActMsgSubserverDisconnected,
@@ -1126,6 +1238,7 @@ impl Handler<ActMsgSubserverDisconnected> for CentralServer {
 
 impl Handler<ActMsgRegisterAdmin> for CentralServer {
     type Result = ();
+    /// Maneja el registro de un administrador.
     fn handle(&mut self, msg: ActMsgRegisterAdmin, _ctx: &mut Context<Self>) -> Self::Result {
         self.active_admins.insert(msg.admin_id, msg.tx.clone());
         println!(
@@ -1166,6 +1279,7 @@ impl Handler<ActMsgRegisterAdmin> for CentralServer {
 }
 impl Handler<ActMsgAdminDisconnected> for CentralServer {
     type Result = ();
+    /// Maneja la desconexión de un administrador.
     fn handle(&mut self, msg: ActMsgAdminDisconnected, _ctx: &mut Context<Self>) -> Self::Result {
         println!("[Central {}] Admin {} desconectado.", self.id, msg.admin_id);
         self.active_admins.remove(&msg.admin_id);
@@ -1199,7 +1313,7 @@ impl Handler<ActMsgAdminDisconnected> for CentralServer {
                 if let Some(next_in_line) = queue.pop_front() {
                     let next_admin_id = next_in_line.admin_id;
                     println!(
-                        "[Central {}] Asignando lock de {:?} al siguiente admin en cola: {}",
+                        "[Central {}] Asignando lock de {:?} al siguiente administrator en cola: {}",
                         self.id, resource, next_admin_id
                     );
                     self.locked_resources
@@ -1233,6 +1347,7 @@ impl Handler<ActMsgAdminDisconnected> for CentralServer {
 impl Handler<ActMsgAdminRequest> for CentralServer {
     type Result = ();
 
+    /// Maneja las solicitudes de los administradores.
     fn handle(&mut self, msg: ActMsgAdminRequest, _ctx: &mut Context<Self>) -> Self::Result {
         let admin_id = match &msg.0 {
             AdminToCentralMsg::RequestData(req) => req.admin_id,
@@ -1245,7 +1360,7 @@ impl Handler<ActMsgAdminRequest> for CentralServer {
 
         let Some(admin_tx) = self.active_admins.get(&admin_id) else {
             println!(
-                "[Central {}] Advertencia: Mensaje de admin {} no registrado, ignorando.",
+                "[Central {}] Advertencia: Mensaje de administrator {} no registrado, ignorando.",
                 self.id, admin_id
             );
             return;
@@ -1281,6 +1396,7 @@ impl Handler<ActMsgAdminRequest> for CentralServer {
 impl Handler<MsgReportBulk> for CentralServer {
     type Result = ();
 
+    /// Maneja los reportes bulk de los subservidores.
     fn handle(&mut self, msg: MsgReportBulk, _ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_leader {
             if let Some(leader_id) = self.leader_id {
@@ -1310,7 +1426,11 @@ impl Handler<MsgReportBulk> for CentralServer {
                     .entry(card_id)
                     .and_modify(|v| *v += charge_amount)
                     .or_insert(charge_amount);
-                self.db_addr.do_send(MsgPersistEvent(DbEvent::BalanceUpdated { card_id, amount: charge_amount }));
+                self.db_addr
+                    .do_send(MsgPersistEvent(DbEvent::BalanceUpdated {
+                        card_id,
+                        amount: charge_amount,
+                    }));
                 let company_id = card_data.company_id;
 
                 if let Some(company_data) = self.all_companies.get_mut(&company_id) {
@@ -1359,6 +1479,7 @@ impl Handler<MsgReportBulk> for CentralServer {
 impl Handler<MsgBalanceCheckQuery> for CentralServer {
     type Result = ();
 
+    /// Maneja las consultas de verificación de saldo de los subservidores.
     fn handle(&mut self, msg: MsgBalanceCheckQuery, _ctx: &mut Context<Self>) -> Self::Result {
         if !self.is_leader {
             if let Some(leader_id) = self.leader_id {
@@ -1407,8 +1528,12 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
             let mut one = HashMap::new();
             one.insert(cid, amt);
             let ver = self.next_version();
-            
-            self.db_addr.do_send(MsgPersistEvent(DbEvent::BalanceUpdated { card_id: cid, amount: amt }));
+
+            self.db_addr
+                .do_send(MsgPersistEvent(DbEvent::BalanceUpdated {
+                    card_id: cid,
+                    amount: amt,
+                }));
             self.replicate_if_leader(CentralReplicationMsg::ApplyBulkSpend {
                 version: ver,
                 bulks: one,
@@ -1445,6 +1570,7 @@ impl Handler<MsgBalanceCheckQuery> for CentralServer {
 impl Handler<MsgCoordinator> for CentralServer {
     type Result = ();
 
+    /// Maneja la notificación de un nuevo líder.
     fn handle(&mut self, msg: MsgCoordinator, _ctx: &mut Context<Self>) -> Self::Result {
         let leader_id = msg.leader_id;
         println!(
@@ -1490,16 +1616,15 @@ impl Handler<MsgCoordinator> for CentralServer {
     }
 }
 
-// Handlers cluster réplica !!!!!!!!!!!!!!!!
 impl Handler<ActMsgRegisterCentralPeer> for CentralServer {
     type Result = ();
+    /// Maneja el registro de un peer central.
     fn handle(&mut self, msg: ActMsgRegisterCentralPeer, ctx: &mut Context<Self>) -> Self::Result {
         println!(
             "[Central {}] Peer central {} registrado.",
             self.id, msg.peer_id
         );
         self.active_peers.insert(msg.peer_id, msg.tx);
-        // Si no hay líder conocido, iniciar elección pequeña tras breve delay
         if self.leader_id.is_none() {
             ctx.run_later(std::time::Duration::from_millis(200), |act, ctx| {
                 if act.leader_id.is_none() {
@@ -1512,6 +1637,8 @@ impl Handler<ActMsgRegisterCentralPeer> for CentralServer {
 
 impl Handler<ActMsgCentralPeerDisconnected> for CentralServer {
     type Result = ();
+
+    /// Maneja la desconexión de un peer central.
     fn handle(
         &mut self,
         msg: ActMsgCentralPeerDisconnected,
@@ -1534,6 +1661,7 @@ impl Handler<ActMsgCentralPeerDisconnected> for CentralServer {
 
 impl Handler<ActMsgElectionTimeout> for CentralServer {
     type Result = ();
+    /// Maneja el timeout de elección.
     fn handle(&mut self, _msg: ActMsgElectionTimeout, ctx: &mut Context<Self>) -> Self::Result {
         if self.waiting_for_ok {
             self.become_leader(ctx);
@@ -1548,6 +1676,7 @@ impl Handler<ActMsgElectionTimeout> for CentralServer {
 
 impl Handler<ActMsgPeerMessage> for CentralServer {
     type Result = ();
+    /// Maneja los mensajes peer-to-peer.
     fn handle(&mut self, msg: ActMsgPeerMessage, ctx: &mut Context<Self>) -> Self::Result {
         if !matches!(msg.msg, PeerToPeerMsg::Ping(_) | PeerToPeerMsg::Pong(_)) {
             println!(
@@ -1612,14 +1741,15 @@ impl Handler<ActMsgPeerMessage> for CentralServer {
 
 impl Handler<ActMsgApplyReplication> for CentralServer {
     type Result = ();
+    /// Maneja la aplicación de mensajes de replicación.
     fn handle(&mut self, msg: ActMsgApplyReplication, _ctx: &mut Context<Self>) -> Self::Result {
         self.apply_replication(msg.0);
     }
 }
 
-// Handler para enviar peer messages manualmente (broadcast)
 impl Handler<ActMsgSendToCentralPeer> for CentralServer {
     type Result = ();
+    /// Maneja el envío de mensajes a todos los peers centrales.
     fn handle(&mut self, msg: ActMsgSendToCentralPeer, _ctx: &mut Context<Self>) -> Self::Result {
         for tx in self.active_peers.values() {
             tx.try_send(CentralPeerWireMsg::Peer(msg.0.clone())).ok();
@@ -1629,18 +1759,20 @@ impl Handler<ActMsgSendToCentralPeer> for CentralServer {
 
 impl Handler<ActMsgQueryLeader> for CentralServer {
     type Result = Option<usize>;
+    /// Maneja la consulta del líder actual.
     fn handle(&mut self, _msg: ActMsgQueryLeader, _ctx: &mut Context<Self>) -> Self::Result {
         self.leader_id
     }
 }
 
-// Consultas internas auxiliares para tests
 #[derive(Message)]
 #[rtype(result = "bool")]
+/// Consulta si existe un administrador con el ID dado.
 pub struct ActMsgQueryHasAdmin(pub u32);
 
 impl Handler<ActMsgQueryHasAdmin> for CentralServer {
     type Result = bool;
+    /// Maneja la consulta de existencia de un administrador.
     fn handle(&mut self, msg: ActMsgQueryHasAdmin, _ctx: &mut Context<Self>) -> Self::Result {
         self.active_admins.contains_key(&msg.0)
     }
@@ -1648,15 +1780,18 @@ impl Handler<ActMsgQueryHasAdmin> for CentralServer {
 
 #[derive(Message)]
 #[rtype(result = "bool")]
+/// Consulta si existe un subservidor con el ID dado.
 pub struct ActMsgQueryHasSubserver(pub u32);
 
 impl Handler<ActMsgQueryHasSubserver> for CentralServer {
     type Result = bool;
+    /// Maneja la consulta de existencia de un subservidor.
     fn handle(&mut self, msg: ActMsgQueryHasSubserver, _ctx: &mut Context<Self>) -> Self::Result {
         self.active_subservers.contains_key(&msg.0)
     }
 }
 
+/// Lanza el servidor unificado que maneja conexiones entrantes.
 async fn launch_unified_server(
     id: usize,
     central_addr: Addr<CentralServer>,
@@ -1688,6 +1823,7 @@ async fn launch_unified_server(
     }
 }
 
+/// Maneja una conexión entrante y realiza el handshake.
 async fn handle_incoming_connection(
     id: usize,
     central_addr: Addr<CentralServer>,
@@ -1764,7 +1900,7 @@ async fn handle_incoming_connection(
     }
 }
 
-// Conector P2P entre servidores centrales  !!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+/// Lanza un conector para un peer central específico.
 async fn launch_peer_connector(
     central_id: usize,
     cerebro_addr: Addr<CentralServer>,
@@ -1842,7 +1978,7 @@ async fn launch_peer_connector(
     }
 }
 
-// Bucle P2P para peers centrales (Ping/Pong + mensajes Bully) !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+/// Ejecuta el bucle de conexión para un peer central.
 async fn run_peer_connection_loop(
     my_id: u32,
     central_addr: Addr<CentralServer>,
@@ -1922,6 +2058,7 @@ async fn run_peer_connection_loop(
     println!("[CentralPeerLoop {}] Detenido.", my_id);
 }
 
+/// Ejecuta el bucle de conexión para un administrador.
 async fn run_admin_connection_loop(
     admin_id: u32,
     central_addr: Addr<CentralServer>,
@@ -1963,7 +2100,7 @@ async fn run_admin_connection_loop(
                         }
                     }
                     _ => {
-                        println!("[AdminLoop {}] Conexión cerrada por admin.", admin_id);
+                        println!("[AdminLoop {}] Conexión cerrada por administrator.", admin_id);
                         break;
                     }
                 }
@@ -1973,6 +2110,7 @@ async fn run_admin_connection_loop(
     println!("[AdminLoop {}] Detenido.", admin_id);
 }
 
+/// Ejecuta el bucle de conexión para un subservidor.
 async fn run_subserver_connection_loop(
     subserver_id: usize,
     central_addr: Addr<CentralServer>,
@@ -2043,8 +2181,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn apply_replication_full_and_incrementals() {
+    #[actix_rt::test]
+    /// Prueba la aplicación de mensajes de replicación completos e incrementales.
+    async fn apply_replication_full_and_incrementals() {
         let mut map = HashMap::new();
         map.insert(1, mk_proc(1, "central_server", 18001));
         let mut cs = CentralServer::new(1, map).unwrap();
@@ -2121,6 +2260,7 @@ mod tests {
     }
 
     #[actix_rt::test]
+    /// Prueba el algoritmo de elección Bully.
     async fn bully_election_highest_id_becomes_leader() {
         // Creamos un mapa con 3 servidores centrales con diferentes IDs
         let mut base: HashMap<usize, ProcesoInfo> = HashMap::new();
@@ -2145,6 +2285,7 @@ mod tests {
     }
 
     #[actix_rt::test]
+    /// Prueba la redirección de requests cuando el servidor no es líder.
     async fn redirect_notleader_admin_and_subserver() {
         let mut base: HashMap<usize, ProcesoInfo> = HashMap::new();
         base.insert(2, mk_proc(2, "central_server", 18112));
@@ -2153,7 +2294,7 @@ mod tests {
         let cs2 = CentralServer::new(2, base.clone()).unwrap().start(); // replica, luego de la eleccion
         let _cs9 = CentralServer::new(9, base.clone()).unwrap().start(); // lider candidato
 
-        // Registrar admin y subservidor en la replica (2)
+        // Registrar administrator y subservidor en la replica (2)
         use tokio::sync::mpsc::channel;
         let (admin_tx, mut admin_rx) = channel(10);
         cs2.do_send(ActMsgRegisterAdmin {
@@ -2187,7 +2328,7 @@ mod tests {
             }
         }
 
-        // Enviar request admin a la replica -> debe responder NotLeader
+        // Enviar request administrator a la replica -> debe responder NotLeader
         cs2.do_send(ActMsgAdminRequest(AdminToCentralMsg::RequestData(
             MsgAdminRequestData {
                 admin_id: 500,
@@ -2196,8 +2337,8 @@ mod tests {
         )));
         let admin_msg = tokio::time::timeout(std::time::Duration::from_secs(2), admin_rx.recv())
             .await
-            .expect("timeout admin recv")
-            .expect("admin channel closed");
+            .expect("timeout administrator recv")
+            .expect("administrator channel closed");
         match admin_msg {
             CentralToAdminMsg::NotLeader { leader_id, .. } => assert_eq!(leader_id, 9),
             _ => panic!("Esperaba NotLeader"),
@@ -2222,6 +2363,7 @@ mod tests {
     }
 
     #[actix_rt::test]
+    /// Prueba la difusión de cambios de líder a los clientes.
     async fn broadcast_leader_change_to_clients() {
         let mut base: HashMap<usize, ProcesoInfo> = HashMap::new();
         base.insert(3, mk_proc(3, "central_server", 18113));
@@ -2230,7 +2372,7 @@ mod tests {
         let cs3 = CentralServer::new(3, base.clone()).unwrap().start();
         let cs11 = CentralServer::new(11, base.clone()).unwrap().start();
 
-        // Registrar admin y subservidor en ambos nodos ANTES de la elección
+        // Registrar administrator y subservidor en ambos nodos ANTES de la elección
         use tokio::sync::mpsc::channel;
         let (admin_tx_3, mut admin_rx_3) = channel(10);
         cs3.do_send(ActMsgRegisterAdmin {

@@ -1,4 +1,4 @@
-use crate::utils::messages::{MsgLoadDbState, MsgPersistEvent};
+pub(crate) use crate::utils::messages::{MsgLoadDbState, MsgOverwriteDb, MsgPersistEvent, MsgSaveStateVersion};
 use crate::utils::types::{CentralCardData, CentralCompanyData};
 use actix::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use crate::utils::messages::MsgLoadStateVersion;
 
 /// Eventos de dominio que modifican el estado del servidor central.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -40,6 +41,7 @@ pub enum DbEvent {
 pub struct CentralDatabase {
     server_id: usize,
     file_path: PathBuf,
+    state_file_path: PathBuf,
 }
 
 impl CentralDatabase {
@@ -47,9 +49,26 @@ impl CentralDatabase {
         Self {
             server_id,
             file_path: PathBuf::from(format!("central_db_{}.jsonl", server_id)),
+            state_file_path: PathBuf::from(format!("central_state_{}.json", server_id)),
         }
     }
 
+    fn load_version(&self) -> u64 {
+        if let Ok(content) = fs::read_to_string(&self.state_file_path) {
+            if let Ok(ver) = serde_json::from_str::<u64>(&content) {
+                println!("[DB {}] Versión de estado restaurada: {}", self.server_id, ver);
+                return ver;
+            }
+        }
+        0
+    }
+    fn save_version(&self, version: u64) {
+        if let Ok(json) = serde_json::to_string(&version) {
+            let _ = fs::write(&self.state_file_path, json);
+        }
+    }
+
+    /// Agrega un evento al final del archivo de la base de datos.
     fn append_event(&self, event: &DbEvent) {
         if let Ok(json) = serde_json::to_string(event) {
             // Append asegura escritura atómica al final del archivo
@@ -65,6 +84,7 @@ impl CentralDatabase {
         }
     }
 
+    /// Reescribe completamente la base de datos en disco a partir del estado en memoria.
     fn overwrite_db(
         &self,
         companies: &HashMap<usize, CentralCompanyData>,
@@ -109,6 +129,7 @@ impl CentralDatabase {
         }
     }
 
+    /// Carga el estado de la base de datos desde el archivo, aplicando todos los eventos.
     fn load_state(
         &self,
     ) -> (
@@ -121,15 +142,13 @@ impl CentralDatabase {
         if let Ok(file) = fs::File::open(&self.file_path) {
             let reader = BufReader::new(file);
             let mut count = 0;
-            for line in reader.lines() {
-                if let Ok(content) = line {
-                    if content.trim().is_empty() {
-                        continue;
-                    }
-                    if let Ok(event) = serde_json::from_str::<DbEvent>(&content) {
-                        self.apply_event_in_memory(&mut companies, &mut cards, event);
-                        count += 1;
-                    }
+            for content in reader.lines().map_while(Result::ok) {
+                if content.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(event) = serde_json::from_str::<DbEvent>(&content) {
+                    self.apply_event_in_memory(&mut companies, &mut cards, event);
+                    count += 1;
                 }
             }
             println!(
@@ -142,6 +161,7 @@ impl CentralDatabase {
         (companies, cards)
     }
 
+    /// Aplica un evento al estado en memoria.
     fn apply_event_in_memory(
         &self,
         companies: &mut HashMap<usize, CentralCompanyData>,
@@ -213,6 +233,7 @@ impl Actor for CentralDatabase {
 
 impl Handler<MsgPersistEvent> for CentralDatabase {
     type Result = ();
+    /// Maneja el mensaje agregando un evento al archivo de la base de datos.
     fn handle(&mut self, msg: MsgPersistEvent, _ctx: &mut Context<Self>) {
         self.append_event(&msg.0);
     }
@@ -226,20 +247,31 @@ impl Handler<MsgLoadDbState> for CentralDatabase {
         ),
         (),
     >;
+    /// Maneja el mensaje cargando el estado de la base de datos desde el archivo.
     fn handle(&mut self, _msg: MsgLoadDbState, _ctx: &mut Context<Self>) -> Self::Result {
         Ok(self.load_state())
     }
 }
 
-#[derive(Message)]
-#[rtype(result = "()")]
-pub struct MsgOverwriteDb {
-    pub companies: HashMap<usize, CentralCompanyData>,
-    pub cards: HashMap<usize, CentralCardData>,
+
+
+impl Handler<MsgSaveStateVersion> for CentralDatabase {
+    type Result = ();
+    fn handle(&mut self, msg: MsgSaveStateVersion, _ctx: &mut Context<Self>) {
+        self.save_version(msg.0);
+    }
+}
+
+impl Handler<MsgLoadStateVersion> for CentralDatabase {
+    type Result = u64;
+    fn handle(&mut self, _msg: MsgLoadStateVersion, _ctx: &mut Context<Self>) -> Self::Result {
+        self.load_version()
+    }
 }
 
 impl Handler<MsgOverwriteDb> for CentralDatabase {
     type Result = ();
+    /// Maneja el mensaje reescribiendo completamente la base de datos en disco.
     fn handle(&mut self, msg: MsgOverwriteDb, _ctx: &mut Context<Self>) {
         self.overwrite_db(&msg.companies, &msg.cards);
     }

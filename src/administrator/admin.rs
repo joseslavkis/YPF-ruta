@@ -12,12 +12,15 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 #[derive(Debug, Clone, PartialEq)]
+/// Recursos que un Administrador puede bloquear.
 pub enum AdminLockState {
     Idle,
     WaitingForLock(LockedResource),
     HasLock(LockedResource),
 }
 
+/// Actor que representa al Administrador (Cerebro) en el sistema.
+/// Maneja comandos CLI y comunicación con servidores centrales.
 pub struct Administrator {
     id: u32,
     company_id: usize,
@@ -45,6 +48,7 @@ impl Administrator {
         }
     }
 
+    /// Envía un mensaje al líder actual del servidor central.
     fn send_to_leader(&mut self, msg: AdminToCentralMsg, ctx: &mut Context<Self>) -> bool {
         if let Some(leader_id) = self.current_leader_id {
             if let Some(tx) = self.central_connections.get(&leader_id) {
@@ -72,12 +76,14 @@ impl Administrator {
         false
     }
 
+    /// Programa un timeout para el comando pendiente.
     fn schedule_command_timeout(&self, ctx: &mut Context<Self>) {
         ctx.run_later(Duration::from_secs(COMMAND_TIMEOUT_SECS), |_act, ctx| {
             ctx.address().do_send(ActMsgAdminCommandTimeout);
         });
     }
 
+    /// Maneja un comando CLI ingresado por el usuario.
     fn handle_cli_command(&mut self, command: String, ctx: &mut Context<Self>) -> bool {
         let parts: Vec<&str> = command.split_whitespace().collect();
         if parts.is_empty() {
@@ -256,6 +262,7 @@ impl Administrator {
         }
     }
 
+    /// Asegura que exista una conexión activa al líder del servidor central.
     fn ensure_connection_to_leader(
         &mut self,
         leader_id: usize,
@@ -318,6 +325,7 @@ impl Actor for Administrator {
 
 impl Handler<ActMsgAdminCommandTimeout> for Administrator {
     type Result = ();
+    /// Maneja el timeout de un comando pendiente, reintentando si es necesario.
     fn handle(&mut self, _msg: ActMsgAdminCommandTimeout, ctx: &mut Context<Self>) -> Self::Result {
         let now = Instant::now();
         let timeout_duration = Duration::from_secs(COMMAND_TIMEOUT_SECS);
@@ -345,6 +353,7 @@ impl Handler<ActMsgAdminCommandTimeout> for Administrator {
 
 impl Handler<ActMsgAdminCentralDisconnected> for Administrator {
     type Result = ();
+    /// Maneja la desconexión de un servidor central, limpiando el estado si era el líder.
     fn handle(&mut self, msg: ActMsgAdminCentralDisconnected, _ctx: &mut Context<Self>) {
         if self.current_leader_id == Some(msg.central_id) {
             self.current_leader_id = None;
@@ -354,6 +363,7 @@ impl Handler<ActMsgAdminCentralDisconnected> for Administrator {
 
 impl Handler<ActMsgCliCommand> for Administrator {
     type Result = ();
+    /// Maneja un comando CLI ingresado por el usuario.
     fn handle(&mut self, msg: ActMsgCliCommand, ctx: &mut Context<Self>) -> Self::Result {
         if let Some(tx) = self.pending_cli_response.take() {
             let _ = tx.send(());
@@ -372,6 +382,7 @@ impl Handler<ActMsgCliCommand> for Administrator {
 
 impl Handler<ActMsgAdminResponse> for Administrator {
     type Result = ();
+    /// Maneja una respuesta recibida del servidor central.
     fn handle(&mut self, msg: ActMsgAdminResponse, ctx: &mut Context<Self>) -> Self::Result {
         match &msg.0 {
             CentralToAdminMsg::NotLeader {
@@ -449,9 +460,12 @@ impl Handler<ActMsgAdminResponse> for Administrator {
 
 impl Handler<ActMsgAdminConnected> for Administrator {
     type Result = ();
-    fn handle(&mut self, _msg: ActMsgAdminConnected, _ctx: &mut Context<Self>) {}
+    fn handle(&mut self, _msg: ActMsgAdminConnected, _ctx: &mut Context<Self>) {
+        /**/
+    }
 }
 
+/// Lanza un conector dedicado para comunicarse con un servidor central.
 async fn launch_dedicated_admin_connector(
     admin_id: u32,
     central_id: usize,
