@@ -338,11 +338,10 @@ impl CentralServer {
             .filter(|card| card.company_id == req.company_id)
             .map(|card| card.individual_limit_price)
             .sum();
-
-        if total_assigned + req.individual_limit > company.global_limit_price {
+        if total_assigned + req.individual_limit > (company.global_limit_price as f64 * 0.85) as u64 {
             return Err(format!(
-                "Error: No se puede asignar límite {} a tarjeta {}. Límite global de compañía {} es {}, ya se han asignado {} a otras tarjetas.",
-                req.individual_limit, req.card_id, req.company_id, company.global_limit_price, total_assigned
+                "Error: El nuevo límite total excedería el límite global de la compañía ({}).",
+                company.global_limit_price
             ));
         }
 
