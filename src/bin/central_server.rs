@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use tp_grupal_arustrados::central_server::server::CentralServer;
 use tp_grupal_arustrados::config;
 use tp_grupal_arustrados::config::ProcesoInfo;
-use tp_grupal_arustrados::utils::utils::extract_id;
+use tp_grupal_arustrados::utils::aux::extract_id;
 
 #[actix_rt::main]
 async fn main() {

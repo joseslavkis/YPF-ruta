@@ -1,4 +1,4 @@
-use crate::station::station::Station;
+use crate::station_pump::station::Station;
 use crate::utils::messages::{
     ActMsgProcessVehicleRequest, MsgAskForSale, MsgFinalDecision, VehicleChargeResponse,
 };
@@ -168,7 +168,7 @@ impl Handler<MsgFinalDecision> for Pump {
 mod tests {
     use super::*;
     use crate::config::ProcesoInfo;
-    use crate::station::station::Station;
+    use crate::station_pump::station::Station;
     use crate::utils::messages::VehicleChargeRequest;
     use std::collections::HashMap;
     use std::net::{Ipv4Addr, SocketAddr};
@@ -198,8 +198,7 @@ mod tests {
         // Direcciones loopback con puerto 0 (ephemeral)
         let sub_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let listen_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let map: HashMap<usize, ProcesoInfo> = HashMap::new();
-        Station::new(1, sub_addr, listen_addr, map).start()
+        Station::new(1, sub_addr, listen_addr).start()
     }
 
     #[actix_rt::test]

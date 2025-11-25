@@ -3,7 +3,7 @@ use actix_rt::test as actix_test;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
-use tp_grupal_arustrados::admin::admin::Administrator;
+use tp_grupal_arustrados::administrator::admin::Administrator;
 use tp_grupal_arustrados::central_server::server::{
     ActMsgQueryHasAdmin, ActMsgQueryHasSubserver, CentralServer,
 };
@@ -37,7 +37,7 @@ async fn admin_auto_reconnects_to_new_leader() {
     let l4 = cs4.send(ActMsgQueryLeader).await.unwrap();
     assert_eq!(l4, Some(12));
 
-    // Poll hasta que el admin se registre en el líder
+    // Poll hasta que el administrator se registre en el líder
     let mut ok = false;
     for _ in 0..30 {
         let has = cs12.send(ActMsgQueryHasAdmin(1001)).await.unwrap();

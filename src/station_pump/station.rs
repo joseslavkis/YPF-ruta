@@ -1,6 +1,5 @@
-use crate::config::ProcesoInfo;
-use crate::station::offline_storage::{MsgAppendSale, OfflineStorage};
-use crate::station::pump::Pump;
+use crate::station_pump::offline_storage::{MsgAppendSale, OfflineStorage};
+use crate::station_pump::pump::Pump;
 use crate::utils::messages::{
     ActMsgGlobalCacheBulkUpdate, ActMsgOfflineAck, ActMsgPaymentResponse,
     ActMsgProcessVehicleRequest, MsgAskForSale, MsgConnectionLost, MsgConnectionRestored,
@@ -32,10 +31,8 @@ pub struct Station {
     id: u32,
     subserver_addr: Arc<TokioRwLock<SocketAddr>>,
     listen_addr: SocketAddr,
-    map: HashMap<usize, ProcesoInfo>,
     is_online: bool,
     offline_buffer: Vec<OfflineSale>,
-    current_offline_session_spent: HashMap<usize, u64>,
     card_cache: HashMap<usize, StationCardCache>,
     transaction_counter: u64,
     pending_requests: HashMap<u64, Addr<Pump>>,
@@ -53,7 +50,6 @@ impl Station {
         id: u32,
         subserver_addr: SocketAddr,
         listen_addr: SocketAddr,
-        map: HashMap<usize, ProcesoInfo>,
     ) -> Self {
         let offline_storage = OfflineStorage::new(id).start();
 
@@ -61,10 +57,8 @@ impl Station {
             id,
             subserver_addr: Arc::new(TokioRwLock::new(subserver_addr)),
             listen_addr,
-            map,
             is_online: false,
             offline_buffer: vec![],
-            current_offline_session_spent: HashMap::new(),
             card_cache: HashMap::new(),
             transaction_counter: 0,
             pending_requests: HashMap::new(),
@@ -275,8 +269,8 @@ async fn handle_incoming_connection(
         return;
     }
 
-    match bincode::deserialize::<MsgHandshakeStation>(&buf) {
-        Ok(handshake) => match handshake.client_type {
+    if let Ok(handshake) = bincode::deserialize::<MsgHandshakeStation>(&buf) {
+        match handshake.client_type {
             StationListenerClientType::Vehicle => {
                 println!(
                     "[Estación {} Listener]: Conexión identificada como [Vehículo]",
@@ -292,8 +286,7 @@ async fn handle_incoming_connection(
                 handle_coordinator_notification(station_id, stream, station_addr, subserver_addr)
                     .await;
             }
-        },
-        Err(_) => {}
+        }
     }
 }
 
@@ -314,30 +307,27 @@ async fn handle_coordinator_notification(
         return;
     }
 
-    match bincode::deserialize::<SubserverToStationMsg>(&buf) {
-        Ok(SubserverToStationMsg::NewLeader(new_leader)) => {
-            println!(
-                "[Estación {} Listener]: ¡Nuevo líder detectado! ID={}, Addr={}",
-                station_id, new_leader.new_leader_id, new_leader.new_leader_addr
-            );
+    if let Ok(SubserverToStationMsg::NewLeader(new_leader)) = bincode::deserialize::<SubserverToStationMsg>(&buf) {
+        println!(
+            "[Estación {} Listener]: ¡Nuevo líder detectado! ID={}, Addr={}",
+            station_id, new_leader.new_leader_id, new_leader.new_leader_addr
+        );
 
-            match new_leader.new_leader_addr.parse::<SocketAddr>() {
-                Ok(new_addr) => {
-                    let old_addr = *subserver_addr.read().await;
-                    println!(
-                        "[Estación {} Listener]: Actualizando líder de {} a {}",
-                        station_id, old_addr, new_addr
-                    );
-                    *subserver_addr.write().await = new_addr;
-                    station_addr.do_send(MsgUpdateSubserverAddr { new_addr });
-                }
-                Err(e) => eprintln!(
-                    "[Estación {} Listener]: Error al parsear dirección: {}",
-                    station_id, e
-                ),
+        match new_leader.new_leader_addr.parse::<SocketAddr>() {
+            Ok(new_addr) => {
+                let old_addr = *subserver_addr.read().await;
+                println!(
+                    "[Estación {} Listener]: Actualizando líder de {} a {}",
+                    station_id, old_addr, new_addr
+                );
+                *subserver_addr.write().await = new_addr;
+                station_addr.do_send(MsgUpdateSubserverAddr { new_addr });
             }
+            Err(e) => eprintln!(
+                "[Estación {} Listener]: Error al parsear dirección: {}",
+                station_id, e
+            ),
         }
-        _ => {}
     }
 }
 
@@ -439,17 +429,12 @@ async fn launch_station_ear(
                     id: station_id,
                 };
 
-                let handshake_success = if let Ok(payload) = bincode::serialize(&handshake) {
-                    let len = payload.len() as u32;
-                    if writer.write_u32(len).await.is_err()
-                        || writer.write_all(&payload).await.is_err()
-                    {
-                        false
-                    } else {
-                        true
+                let handshake_success = match bincode::serialize(&handshake) {
+                    Ok(payload) => {
+                        let len = payload.len() as u32;
+                        writer.write_u32(len).await.is_ok() && writer.write_all(&payload).await.is_ok()
                     }
-                } else {
-                    false
+                    Err(_) => false,
                 };
 
                 if handshake_success {

@@ -639,6 +639,29 @@ impl CentralServer {
 
     /// Actualiza el límite de una tarjeta, retornando éxito o razón de fallo.
     fn update_card_limit(&mut self, card_id: usize, new_limit: u64) -> (bool, Option<String>) {
+        let company_id = if let Some(c) = self.all_cards.get(&card_id) {
+            c.company_id
+        } else {
+            return (false, Some("La tarjeta ya no existe".to_string()));
+        };
+
+        if let Some(company) = self.all_companies.get(&company_id) {
+            let current_assigned_sum: u64 = self.all_cards.iter()
+                .filter(|(&id, card)| card.company_id == company_id && id != card_id)
+                .map(|(_, card)| card.individual_limit_price)
+                .sum();
+
+            if (current_assigned_sum as f64 * 0.85) as u64 + new_limit > company.global_limit_price {
+                return (false, Some(format!(
+                    "Rechazado: El nuevo límite total ({}) excedería el límite global de la compañía ({})",
+                    current_assigned_sum + new_limit,
+                    company.global_limit_price
+                )));
+            }
+        } else {
+            return (false, Some("Error interno: Compañía asociada no encontrada".to_string()));
+        }
+
         let Some(card_data) = self.all_cards.get_mut(&card_id) else {
             return (false, Some("La tarjeta ya no existe".to_string()));
         };
@@ -661,15 +684,18 @@ impl CentralServer {
                 )),
             );
         }
+
         let old_limit = card_data.hard_limit;
         card_data.individual_limit_price = new_limit;
         card_data.hard_limit = new_limit;
         card_data.soft_limit = (new_limit as f64 * 0.8) as u64;
+
         self.db_addr
             .do_send(MsgPersistEvent(DbEvent::CardLimitUpdated {
                 id: card_id,
                 new_limit,
             }));
+
         let update_msg = CentralToSubserverMsg::GlobalCacheUpdate(MsgGlobalCacheUpdate {
             card_id,
             data: card_data.clone().into(),
@@ -693,6 +719,7 @@ impl CentralServer {
             card_id,
             new_limit,
         });
+
         (true, None)
     }
 
@@ -1266,7 +1293,7 @@ impl Handler<ActMsgAdminDisconnected> for CentralServer {
                 if let Some(next_in_line) = queue.pop_front() {
                     let next_admin_id = next_in_line.admin_id;
                     println!(
-                        "[Central {}] Asignando lock de {:?} al siguiente admin en cola: {}",
+                        "[Central {}] Asignando lock de {:?} al siguiente administrator en cola: {}",
                         self.id, resource, next_admin_id
                     );
                     self.locked_resources
@@ -1313,7 +1340,7 @@ impl Handler<ActMsgAdminRequest> for CentralServer {
 
         let Some(admin_tx) = self.active_admins.get(&admin_id) else {
             println!(
-                "[Central {}] Advertencia: Mensaje de admin {} no registrado, ignorando.",
+                "[Central {}] Advertencia: Mensaje de administrator {} no registrado, ignorando.",
                 self.id, admin_id
             );
             return;
@@ -2054,7 +2081,7 @@ async fn run_admin_connection_loop(
                         }
                     }
                     _ => {
-                        println!("[AdminLoop {}] Conexión cerrada por admin.", admin_id);
+                        println!("[AdminLoop {}] Conexión cerrada por administrator.", admin_id);
                         break;
                     }
                 }
@@ -2248,7 +2275,7 @@ mod tests {
         let cs2 = CentralServer::new(2, base.clone()).unwrap().start(); // replica, luego de la eleccion
         let _cs9 = CentralServer::new(9, base.clone()).unwrap().start(); // lider candidato
 
-        // Registrar admin y subservidor en la replica (2)
+        // Registrar administrator y subservidor en la replica (2)
         use tokio::sync::mpsc::channel;
         let (admin_tx, mut admin_rx) = channel(10);
         cs2.do_send(ActMsgRegisterAdmin {
@@ -2282,7 +2309,7 @@ mod tests {
             }
         }
 
-        // Enviar request admin a la replica -> debe responder NotLeader
+        // Enviar request administrator a la replica -> debe responder NotLeader
         cs2.do_send(ActMsgAdminRequest(AdminToCentralMsg::RequestData(
             MsgAdminRequestData {
                 admin_id: 500,
@@ -2291,8 +2318,8 @@ mod tests {
         )));
         let admin_msg = tokio::time::timeout(std::time::Duration::from_secs(2), admin_rx.recv())
             .await
-            .expect("timeout admin recv")
-            .expect("admin channel closed");
+            .expect("timeout administrator recv")
+            .expect("administrator channel closed");
         match admin_msg {
             CentralToAdminMsg::NotLeader { leader_id, .. } => assert_eq!(leader_id, 9),
             _ => panic!("Esperaba NotLeader"),
@@ -2326,7 +2353,7 @@ mod tests {
         let cs3 = CentralServer::new(3, base.clone()).unwrap().start();
         let cs11 = CentralServer::new(11, base.clone()).unwrap().start();
 
-        // Registrar admin y subservidor en ambos nodos ANTES de la elección
+        // Registrar administrator y subservidor en ambos nodos ANTES de la elección
         use tokio::sync::mpsc::channel;
         let (admin_tx_3, mut admin_rx_3) = channel(10);
         cs3.do_send(ActMsgRegisterAdmin {

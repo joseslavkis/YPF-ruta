@@ -992,16 +992,16 @@ impl Handler<ActMsgPeriodicStationCheck> for RegionalCoordinator {
                 .collect();
 
             for (sid, addr) in all_stations {
-                if !self.active_stations.contains_key(&(sid as u32)) {
-                    if !self
-                        .pending_station_notifications
-                        .iter()
-                        .any(|r| r.station_id == sid)
-                    {
-                        println!("[Coord. {}] Heartbeat: Estación {} desconectada. Agregando a cola de conexión.", self.id, sid);
-                        self.pending_station_notifications
-                            .push(StationNotificationRetry::new(sid, addr));
-                    }
+
+                if !self.active_stations.contains_key(&(sid as u32))
+                    && !self
+                    .pending_station_notifications
+                    .iter()
+                    .any(|r| r.station_id == sid)
+                {
+                    println!("[Coord. {}] Heartbeat: Estación {} desconectada. Agregando a cola de conexión.", self.id, sid);
+                    self.pending_station_notifications
+                        .push(StationNotificationRetry::new(sid, addr));
                 }
             }
         }

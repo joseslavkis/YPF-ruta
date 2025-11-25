@@ -1587,7 +1587,7 @@ La estación se conecta automáticamente al coordinador líder (ID 13 en este ej
 
 ```bash
 # Terminal 8: Admin ID 1 para compañía 1
-cargo run --release --bin admin 1 1
+cargo run --release --bin administrator 1 1
 ```
 
 **Salida esperada:**

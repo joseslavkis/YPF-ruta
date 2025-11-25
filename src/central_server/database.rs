@@ -124,15 +124,13 @@ impl CentralDatabase {
         if let Ok(file) = fs::File::open(&self.file_path) {
             let reader = BufReader::new(file);
             let mut count = 0;
-            for line in reader.lines() {
-                if let Ok(content) = line {
-                    if content.trim().is_empty() {
-                        continue;
-                    }
-                    if let Ok(event) = serde_json::from_str::<DbEvent>(&content) {
-                        self.apply_event_in_memory(&mut companies, &mut cards, event);
-                        count += 1;
-                    }
+            for content in reader.lines().map_while(Result::ok) {
+                if content.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(event) = serde_json::from_str::<DbEvent>(&content) {
+                    self.apply_event_in_memory(&mut companies, &mut cards, event);
+                    count += 1;
                 }
             }
             println!(

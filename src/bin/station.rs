@@ -4,7 +4,7 @@ use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
 use tp_grupal_arustrados::config;
 use tp_grupal_arustrados::config::ProcesoInfo;
-use tp_grupal_arustrados::station::station::Station;
+use tp_grupal_arustrados::station_pump::station::Station;
 
 #[actix_rt::main]
 async fn main() {
@@ -29,12 +29,12 @@ async fn main() {
         station_id, station_listen_addr, subserver_addr
     );
 
-    start_station(station_id, subserver_addr, station_listen_addr, config_map).await;
+    start_station(station_id, subserver_addr, station_listen_addr).await;
 }
 
 /// Obtiene la información de la estación desde el mapa de configuración.
 fn get_station_info(
-    config_map: &std::collections::HashMap<usize, ProcesoInfo>,
+    config_map: &HashMap<usize, ProcesoInfo>,
     station_id: u32,
 ) -> &ProcesoInfo {
     config_map
@@ -86,10 +86,9 @@ async fn start_station(
     station_id: u32,
     subserver_addr: SocketAddr,
     station_listen_addr: SocketAddr,
-    config_map: std::collections::HashMap<usize, ProcesoInfo>,
 ) {
     let _station_addr =
-        Station::new(station_id, subserver_addr, station_listen_addr, config_map).start();
+        Station::new(station_id, subserver_addr, station_listen_addr).start();
 
     println!("[Estación {}]: Actor de Estación arrancado.", station_id);
 
