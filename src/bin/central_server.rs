@@ -11,7 +11,7 @@ async fn main() {
 
     println!("[Central {}]: Iniciando...", server_id);
 
-    let config_map = extract_config_map("central_server_mapa.json".to_string());
+    let config_map = extract_config_map("config_jsons/central_server_mapa.json".to_string());
 
     let server = match CentralServer::new(server_id as usize, config_map) {
         Ok(srv) => srv,

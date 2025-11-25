@@ -1,5 +1,0 @@
-[
-  { "id": 11, "role": "station", "ip": "127.0.0.1", "port": 9011 },
-  { "id": 12, "role": "station", "ip": "127.0.0.1", "port": 9012 },
-  { "id": 13, "role": "station", "ip": "127.0.0.1", "port": 9013 }
-]
