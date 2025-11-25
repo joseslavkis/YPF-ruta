@@ -442,13 +442,13 @@ El `transaction_id` permite correlacionar luego la respuesta `MsgPaymentResponse
 
 3. **Estación -> Subservidor** (venta offline acumulada que se está subiendo al volver online)
 ```rust
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct MsgReportOfflineSale {
+pub struct MsgReportOfflineSalesBulk {
     pub station_id: u32,
-    pub sale: OfflineSale,
+    pub batch_id: OfflineBatchId,
+    pub sales: Vec<OfflineSale>,
 }
 ```
-Se usa al salir del modo aislado. Se envía cada venta atrasada del `offline_buffer`, una por una, y se espera un ACK (`MsgSyncAck`) antes de borrar esa venta del buffer local para no perderla si la conexión se corta de nuevo a mitad de la sincronización.
+Se usa al salir del modo aislado. La estación empaqueta todas las ventas pendientes del offline_buffer en un único mensaje (Bulk) y lo envía al coordinador. Se espera un ACK (MsgOfflineAck) que confirma el lote completo por su ID antes de borrar las ventas del disco.
 ### Protocolos de transporte y de aplicación
 - **Estación <-> Surtidor**: comunicación interna a proceso usando Actix. No hay sockets; son mensajes entre actores. Esto garantiza exclusión de acceso al estado interno porque cada actor procesa de a un mensaje a la vez.
 - **Estación <-> Subservidor**: comunicación por **TCP** usando mensajes serializados (`serde`).
@@ -1307,8 +1307,8 @@ En el diseño inicial, se mencionaba un "buffer offline" genérico. En la implem
   - `offline_sales_station_{id}.json`: Una línea JSON por venta (append-only).
   - `station_state_{id}.json`: Contiene el último `batch_id` sincronizado.
 - **Sincronización Post-Reconexión**:
-  - Al volver online, la estación carga todas las ventas pendientes (`MsgLoadAll`) y las envía de a una al coordinador con `MsgReportOfflineSalesBulk`.
-  - Espera `MsgOfflineAck` por cada batch antes de actualizar el `batch_id` y eliminar las ventas del archivo.
+  - Al volver online, la estación carga todas las ventas pendientes (`MsgLoadAll`) y las envía todas juntas en un único lote al coordinador con `MsgReportOfflineSalesBulk`.
+  - Espera un único `MsgOfflineAck` para el lote completo (`batch_id`) antes de actualizar el estado en disco y eliminar las ventas procesadas.
   - Si la conexión se vuelve a caer a mitad de sincronización, las ventas no confirmadas permanecen en disco para el siguiente intento.
 
 ---
@@ -1392,11 +1392,11 @@ Se agregó un archivo completo de tests de integración (`tests/integration_reco
 
 ### 8.1. Umbral de Broadcast en Coordinador
 - **Diseño inicial**: Se mencionaba bulk por umbral sin especificar un valor.
-- **Implementación final**: `BULK_MIN_AMOUNT = 2000` (pesos) y broadcast de caché a estaciones cuando el acumulador supera `STATION_BROADCAST_THRESHOLD = 10000`.
+- **Implementación final**: `BULK_MIN_AMOUNT = 2000` (pesos) y broadcast de caché a estaciones cuando el acumulador supera `STATION_BROADCAST_THRESHOLD = 5000`.
 - **Justificación**: Balance entre frescura de datos y tráfico de red.
 
 ### 8.2. Timeout de ACK para Bulks
-- **Implementación**: `BULK_ACK_TIMEOUT_SECS = 120` (2 minutos). Si no llega ACK del central, el bulk se reinyecta en `unreported_spent` para reintento.
+- **Implementación**: `BULK_ACK_TIMEOUT_SECS = 30`. Si no llega ACK del central, el bulk se reinyecta en `unreported_spent` para reintento.
 - **Justificación**: Garantiza durabilidad de reportes ante fallas transitorias de red o caídas del líder durante el procesamiento.
 
 ### 8.3. Métricas de Cambio para Broadcast Selectivo
